@@ -8,7 +8,8 @@ screens, drawn by the game itself, and you use them by touch while you keep play
 
 - **Journal:** the Map (the same map as the game's, with its zoom buttons and your notes), Quests, Story, Notes and
   Progress, on the tabs down its side.
-- **Character screen:** the inventory with the party's portraits, plus Stats, Skills and Awards.
+- **Character screen:** the inventory with the party's portrait bar under it (tap a portrait to show that member,
+  drop an item on one to give it), plus Stats, Skills and Awards.
   - **Drag** an item to move it, onto the paper doll to wear it, or onto a portrait to give it.
   - **Hold** your finger on an item to see its details, just like in the game.
   - Sort, the Workbench and the bags work as they do in the game.
@@ -20,6 +21,27 @@ screens, drawn by the game itself, and you use them by touch while you keep play
 Everything goes through the game's own rules, exactly as on its normal screens. Messages from the bottom screen
 ("Pack is Full!") show in the game's status bar up top. Your controller keeps controlling the game while you use the
 touch screen.
+
+## Controller
+
+The Thor's own buttons and sticks work in DualS without a key mapper app (turn off any key mapper you used for
+OpenYAMM, or buttons press twice):
+
+| Button | Does |
+|---|---|
+| Left stick / d-pad | Walk |
+| Right stick | Look around |
+| B (bottom) | Talk, open, pick up (Trigger) |
+| A (right) | Attack |
+| Y (left) | Cast the ready spell |
+| X (top) | Spellbook |
+| L1 / R1 | Next party member / Turn-based combat |
+| L2 / R2 | Rest / Jump |
+| Select / Start | Journal (on the bottom screen) / Menu |
+| L3 / R3 | Always run / Centre the view |
+
+The buttons press the game's own actions, so changing an action's key in the game's controls settings keeps the
+button working.
 
 ## Download
 

@@ -316,10 +316,10 @@ index 4dce93f97..29926f614 100644
      static long downloadSize(Context context, Manifest manifest) {
 diff --git a/android/app/src/main/java/org/openyamm/android/companion/CompanionSecondScreen.java b/android/app/src/main/java/org/openyamm/android/companion/CompanionSecondScreen.java
 new file mode 100644
-index 000000000..5c1ad7172
+index 000000000..14a9acfac
 --- /dev/null
 +++ b/android/app/src/main/java/org/openyamm/android/companion/CompanionSecondScreen.java
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,221 @@
 +package org.openyamm.android.companion;
 +
 +import android.app.Activity;
@@ -487,7 +487,8 @@ index 000000000..5c1ad7172
 +    private static final class TouchSurfaceView extends SurfaceView implements SurfaceHolder.Callback {
 +        TouchSurfaceView(Context context) {
 +            super(context);
-+            getHolder().setFormat(PixelFormat.RGBA_8888);
++            // Opaque: the game's see-through panels (the Workbench) must not show the launcher behind them.
++            getHolder().setFormat(PixelFormat.RGBX_8888);
 +            getHolder().addCallback(this);
 +        }
 +
@@ -709,14 +710,15 @@ index 38ff5578e..5d095cde6 100644
 +    <string name="app_name">OpenYAMM DualS</string>
  </resources>
 diff --git a/game/CMakeLists.txt b/game/CMakeLists.txt
-index 28787c37a..b0c8e28d2 100644
+index 28787c37a..d8916be48 100644
 --- a/game/CMakeLists.txt
 +++ b/game/CMakeLists.txt
-@@ -379,6 +379,7 @@ add_library(openyamm_game STATIC
+@@ -379,6 +379,8 @@ add_library(openyamm_game STATIC
      ui/GameplayBattleOrders.cpp
      ui/GameplayCraftingBenchRenderer.cpp
      ui/GameplayCraftingBenchView.cpp
 +    companion/SecondScreen.cpp
++    companion/ControllerInput.cpp
      ui/GameplayJournalAuras.cpp
      ui/GameplayJournalProgress.cpp
      ui/GameplayJournalTrainers.cpp
@@ -738,6 +740,26 @@ index e578b5f13..2858b22ef 100644
                drawLoadingOverlay();
                updateScreenshotCaptureFrame();
            },
+diff --git a/game/app/GameInputSystem.cpp b/game/app/GameInputSystem.cpp
+index f1b4fc9d0..46455e165 100644
+--- a/game/app/GameInputSystem.cpp
++++ b/game/app/GameInputSystem.cpp
+@@ -1,4 +1,5 @@
+ #include "game/app/GameInputSystem.h"
++#include "game/companion/ControllerInput.h"
+ 
+ #include "game/app/MobileJoystickDirection.h"
+ 
+@@ -998,6 +999,9 @@ void GameInputSystem::updateFromEngineInput(
+     static_cast<void>(touchControls);
+ #endif
+ 
++    // OpenYAMM DualS: a game controller (the AYN Thor's buttons and sticks) presses the actions bound to its buttons.
++    ControllerInput::apply(settings, actionHeld, m_frame, blockGameplayInput);
++
+     m_frame.leftMouseButton = buildButtonState(leftMouseButtonHeld, m_previousLeftMouseButtonHeld);
+     m_frame.rightMouseButton = buildButtonState(rightMouseButtonHeld, m_previousRightMouseButtonHeld);
+     m_frame.middleMouseButton = buildButtonState(middleMouseButtonHeld, m_previousMiddleMouseButtonHeld);
 diff --git a/game/app/GameSession.cpp b/game/app/GameSession.cpp
 index 17791b353..8228b8603 100644
 --- a/game/app/GameSession.cpp
@@ -808,17 +830,321 @@ index e17dbf855..f8414017a 100644
      GameplayUiRuntime m_gameplayUiRuntime;
      GameplayActorService m_gameplayActorService;
      // Hands the guests' places to the world and advances their parties' recovery and timed states.
+diff --git a/game/companion/ControllerInput.cpp b/game/companion/ControllerInput.cpp
+new file mode 100644
+index 000000000..f5cf695bf
+--- /dev/null
++++ b/game/companion/ControllerInput.cpp
+@@ -0,0 +1,248 @@
++#include "game/companion/ControllerInput.h"
++
++#include "game/app/GameSettings.h"
++#include "game/gameplay/GameplayInputFrame.h"
++
++#include <SDL3/SDL.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <optional>
++
++namespace OpenYAMM::Game
++{
++namespace
++{
++constexpr float StickDeadZone = 0.3f;
++constexpr float LookDeadZone = 0.15f;
++constexpr float TriggerThreshold = 0.5f;
++// Look speed at full right-stick tilt, in the mouse-look's units (pixels of mouse movement) per second.
++constexpr float LookUnitsPerSecond = 900.0f;
++constexpr uint64_t ReconnectIntervalNanoseconds = 1000000000ull;
++
++struct ButtonAction
++{
++    SDL_GamepadButton button;
++    std::optional<KeyboardAction> action;
++    // A key pressed with the action (or instead of one).
++    SDL_Scancode extraKey = SDL_SCANCODE_UNKNOWN;
++};
++
++constexpr ButtonAction ButtonActions[] = {
++    {SDL_GAMEPAD_BUTTON_SOUTH, KeyboardAction::Trigger},
++    {SDL_GAMEPAD_BUTTON_EAST, KeyboardAction::Attack},
++    {SDL_GAMEPAD_BUTTON_WEST, KeyboardAction::CastReady},
++    {SDL_GAMEPAD_BUTTON_NORTH, KeyboardAction::Cast},
++    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, KeyboardAction::CharCycle},
++    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, KeyboardAction::Combat},
++    {SDL_GAMEPAD_BUTTON_BACK, KeyboardAction::MapBook},
++    {SDL_GAMEPAD_BUTTON_START, std::nullopt, SDL_SCANCODE_ESCAPE},
++    {SDL_GAMEPAD_BUTTON_LEFT_STICK, KeyboardAction::AlwaysRun},
++    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, KeyboardAction::CenterView},
++    {SDL_GAMEPAD_BUTTON_DPAD_UP, KeyboardAction::Forward},
++    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, KeyboardAction::Backward},
++    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, KeyboardAction::Left},
++    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, KeyboardAction::Right},
++};
++
++struct ControllerState
++{
++    bool subsystemTried = false;
++    bool subsystemReady = false;
++    SDL_Gamepad *pGamepad = nullptr;
++    uint64_t lastConnectAttempt = 0;
++    uint64_t lastApply = 0;
++    std::array<bool, SDL_SCANCODE_COUNT> previousKeys = {};
++    int suppressDepth = 0;
++};
++
++ControllerState &state()
++{
++    static ControllerState controller;
++    return controller;
++}
++
++bool ensureGamepad(ControllerState &controller, uint64_t now)
++{
++    if (!controller.subsystemTried)
++    {
++        controller.subsystemTried = true;
++        controller.subsystemReady = SDL_WasInit(SDL_INIT_GAMEPAD) != 0 || SDL_InitSubSystem(SDL_INIT_GAMEPAD);
++
++        if (!controller.subsystemReady)
++        {
++            SDL_Log("OpenYAMM DualS: no controller support: %s", SDL_GetError());
++        }
++    }
++
++    if (!controller.subsystemReady)
++    {
++        return false;
++    }
++
++    if (controller.pGamepad != nullptr && !SDL_GamepadConnected(controller.pGamepad))
++    {
++        SDL_CloseGamepad(controller.pGamepad);
++        controller.pGamepad = nullptr;
++    }
++
++    if (controller.pGamepad == nullptr && now - controller.lastConnectAttempt >= ReconnectIntervalNanoseconds)
++    {
++        controller.lastConnectAttempt = now;
++        int count = 0;
++        SDL_JoystickID *pIds = SDL_GetGamepads(&count);
++
++        if (pIds != nullptr && count > 0)
++        {
++            controller.pGamepad = SDL_OpenGamepad(pIds[0]);
++
++            if (controller.pGamepad != nullptr)
++            {
++                SDL_Log("OpenYAMM DualS: using the controller '%s'", SDL_GetGamepadName(controller.pGamepad));
++            }
++        }
++
++        SDL_free(pIds);
++    }
++
++    return controller.pGamepad != nullptr;
++}
++
++float axis(SDL_Gamepad *pGamepad, SDL_GamepadAxis which)
++{
++    return std::clamp(float(SDL_GetGamepadAxis(pGamepad, which)) / 32767.0f, -1.0f, 1.0f);
++}
++
++// Tilt past the dead zone, rescaled to 0-1 and curved for fine control near the centre.
++float shaped(float value, float deadZone)
++{
++    const float magnitude = std::abs(value);
++
++    if (magnitude <= deadZone)
++    {
++        return 0.0f;
++    }
++
++    const float scaled = (magnitude - deadZone) / (1.0f - deadZone);
++    return std::copysign(scaled * scaled, value);
++}
++}
++
++ControllerInput::Suppress::Suppress()
++{
++    ++state().suppressDepth;
++}
++
++ControllerInput::Suppress::~Suppress()
++{
++    --state().suppressDepth;
++}
++
++void ControllerInput::apply(
++    const GameSettings &settings,
++    std::array<bool, KeyboardActionCount> &actionHeld,
++    GameplayInputFrame &frame,
++    bool blockGameplayInput)
++{
++    ControllerState &controller = state();
++
++    if (controller.suppressDepth > 0)
++    {
++        return;
++    }
++
++    const uint64_t now = SDL_GetTicksNS();
++    const float seconds = controller.lastApply == 0 ? 0.0f
++        : std::min(0.1f, float(now - controller.lastApply) * 1.0e-9f);
++    controller.lastApply = now;
++    std::array<bool, SDL_SCANCODE_COUNT> keys = {};
++
++    if (!blockGameplayInput && ensureGamepad(controller, now))
++    {
++        SDL_Gamepad *pGamepad = controller.pGamepad;
++        const auto press =
++            [&settings, &actionHeld, &keys](std::optional<KeyboardAction> action, SDL_Scancode extraKey)
++            {
++                if (action)
++                {
++                    actionHeld[keyboardActionIndex(*action)] = true;
++                    const SDL_Scancode scancode = settings.keyboard.keyboardBinding(*action);
++
++                    if (scancode > SDL_SCANCODE_UNKNOWN && scancode < SDL_SCANCODE_COUNT)
++                    {
++                        keys[scancode] = true;
++                    }
++                }
++
++                if (extraKey > SDL_SCANCODE_UNKNOWN && extraKey < SDL_SCANCODE_COUNT)
++                {
++                    keys[extraKey] = true;
++                }
++            };
++
++        for (const ButtonAction &mapping : ButtonActions)
++        {
++            if (SDL_GetGamepadButton(pGamepad, mapping.button))
++            {
++                press(mapping.action, mapping.extraKey);
++            }
++        }
++
++        if (axis(pGamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TriggerThreshold)
++        {
++            press(KeyboardAction::Rest, SDL_SCANCODE_UNKNOWN);
++        }
++
++        if (axis(pGamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TriggerThreshold)
++        {
++            press(KeyboardAction::Jump, SDL_SCANCODE_UNKNOWN);
++        }
++
++        // The left stick walks like the d-pad (forward, back, and the side keys).
++        const float moveX = axis(pGamepad, SDL_GAMEPAD_AXIS_LEFTX);
++        const float moveY = axis(pGamepad, SDL_GAMEPAD_AXIS_LEFTY);
++
++        if (moveY < -StickDeadZone)
++        {
++            press(KeyboardAction::Forward, SDL_SCANCODE_UNKNOWN);
++        }
++        else if (moveY > StickDeadZone)
++        {
++            press(KeyboardAction::Backward, SDL_SCANCODE_UNKNOWN);
++        }
++
++        if (moveX < -StickDeadZone)
++        {
++            press(KeyboardAction::Left, SDL_SCANCODE_UNKNOWN);
++        }
++        else if (moveX > StickDeadZone)
++        {
++            press(KeyboardAction::Right, SDL_SCANCODE_UNKNOWN);
++        }
++
++        // The right stick looks around through the mouse look, as a touch drag does.
++        const float lookX = shaped(axis(pGamepad, SDL_GAMEPAD_AXIS_RIGHTX), LookDeadZone);
++        const float lookY = shaped(axis(pGamepad, SDL_GAMEPAD_AXIS_RIGHTY), LookDeadZone);
++        frame.relativeMouseX += lookX * LookUnitsPerSecond * seconds;
++        frame.relativeMouseY += (settings.invertMouseY ? -lookY : lookY) * LookUnitsPerSecond * seconds;
++    }
++
++    for (size_t scancode = 0; scancode < keys.size(); ++scancode)
++    {
++        if (!keys[scancode])
++        {
++            continue;
++        }
++
++        frame.keyboardHeld[scancode] = true;
++
++        if (!controller.previousKeys[scancode] && frame.keyboardPressCounts[scancode] < UINT16_MAX)
++        {
++            ++frame.keyboardPressCounts[scancode];
++        }
++    }
++
++    controller.previousKeys = keys;
++}
++}
+diff --git a/game/companion/ControllerInput.h b/game/companion/ControllerInput.h
+new file mode 100644
+index 000000000..615617754
+--- /dev/null
++++ b/game/companion/ControllerInput.h
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include "game/app/KeyboardBindings.h"
++
++#include <array>
++
++// OpenYAMM DualS: a game controller, such as the AYN Thor's built-in buttons and sticks, plays the game without a key
++// mapper. Its buttons press the game's own actions (and the keys bound to them, so everything that reads keys sees
++// them); the left stick and the d-pad walk, the right stick looks around.
++//
++//   Bottom button (Thor B, Xbox A)    Trigger: talk, open, pick up (Space)
++//   Right button  (Thor A, Xbox B)    Attack
++//   Left button   (Thor Y, Xbox X)    Cast the ready spell
++//   Top button    (Thor X, Xbox Y)    Spellbook
++//   L1 / R1                           Next party member / Turn-based combat
++//   L2 / R2                           Rest / Jump
++//   Select / Start                    Journal / Menu (Escape)
++//   L3 / R3                           Always run / Centre the view
++namespace OpenYAMM::Game
++{
++struct GameSettings;
++struct GameplayInputFrame;
++
++namespace ControllerInput
++{
++// Called once a frame by the input system (GameInputSystem::updateFromEngineInput) before it finishes the frame.
++void apply(
++    const GameSettings &settings,
++    std::array<bool, KeyboardActionCount> &actionHeld,
++    GameplayInputFrame &frame,
++    bool blockGameplayInput);
++
++// While it lives, apply() leaves frames alone: the second screen's own touch input must not take the controller.
++class Suppress
++{
++public:
++    Suppress();
++    ~Suppress();
++    Suppress(const Suppress &) = delete;
++    Suppress &operator=(const Suppress &) = delete;
++};
++}
++}
 diff --git a/game/companion/SecondScreen.cpp b/game/companion/SecondScreen.cpp
 new file mode 100644
-index 000000000..d07e97f94
+index 000000000..7b8b53f40
 --- /dev/null
 +++ b/game/companion/SecondScreen.cpp
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,619 @@
 +#include "game/companion/SecondScreen.h"
 +
 +#include "game/app/GameInputSystem.h"
 +#include "game/app/GameSession.h"
 +#include "game/app/GameSettings.h"
++#include "game/companion/ControllerInput.h"
 +#include "game/events/EventRuntime.h"
 +#include "game/gameplay/GameplayInputFrame.h"
 +#include "game/gameplay/GameplayScreenController.h"
@@ -827,12 +1153,15 @@ index 000000000..d07e97f94
 +#include "game/render/WaterMath.h"
 +#include "game/ui/GameplayAlchemyBenchRenderer.h"
 +#include "game/ui/GameplayDialogueRenderer.h"
++#include "game/gameplay/GameplayHudInputController.h"
 +#include "game/ui/GameplayHudOverlaySupport.h"
++#include "game/ui/GameplayHudRenderer.h"
 +#include "game/ui/GameplayOverlayTypes.h"
 +#include "game/ui/GameplayPartyOverlayRenderer.h"
 +#include "game/ui/GameplaySoloTalentsPage.h"
 +#include "game/ui/GameplayUiController.h"
 +#include "game/ui/GameplayUiOverlayOrchestrator.h"
++#include "game/ui/GameplayUiRenderer.h"
 +#include "game/ui/GameplayUiRuntime.h"
 +
 +#include <SDL3/SDL.h>
@@ -1178,6 +1507,14 @@ index 000000000..d07e97f94
 +    context.beginRenderedInspectableHudFrame();
 +    std::shared_ptr<CharacterOverlayFrameData> characterFrameData;
 +    GameplayPartyOverlayRenderer::renderCharacterOverlay(context, width, height, false, characterFrameData);
++
++    // Under the Character screen, the HUD's party bar (its portraits) and status line, as in play.
++    if (context.currentHudScreenState() == GameplayHudScreenState::Character)
++    {
++        GameplayUiRenderer::renderGameplayHudArt(context, width, height);
++        GameplayHudRenderer::renderGameplayHud(context, width, height);
++    }
++
 +    GameplayPartyOverlayRenderer::renderCharacterOverlay(context, width, height, true, characterFrameData);
 +    GameplaySoloTalentsPage::render(context, width, height);
 +    GameplayAlchemyBenchRenderer::render(context, width, height);
@@ -1211,7 +1548,10 @@ index 000000000..d07e97f94
 +    const int height = state.height;
 +
 +    // Touch only: the controller and keys keep playing the game on the main screen.
-+    state.input.updateFromEngineInput(width, height, 0.0f, settings, false, false, false, false, false, true, {});
++    {
++        ControllerInput::Suppress noController;
++        state.input.updateFromEngineInput(width, height, 0.0f, settings, false, false, false, false, false, true, {});
++    }
 +    GameplayInputFrame &input = state.input.frame();
 +    input.keyboardHeld.fill(false);
 +    input.keyboardPressCounts.fill(0);
@@ -1227,10 +1567,38 @@ index 000000000..d07e97f94
 +            openMode(state, context);
 +        }
 +
++        // The party's portraits under the Character screen: tap one to show that member, drop an item on one to give
++        // it (in play the main HUD takes these, before the screens and on a touch release after them).
++        const bool portraitsShown = state.mode == Mode::Character && !context.activeEventDialog().isActive;
++        const GameplayPartyPortraitInputConfig portraitConfig{
++            .screenWidth = width,
++            .screenHeight = height,
++            .pointerX = input.pointerX,
++            .pointerY = input.pointerY,
++            .leftButtonPressed = input.leftMouseButton.pressed,
++            .rightButtonPressed = input.rightMouseButton.held,
++            .rightPressUsesHeldItem = true,
++            .touchItemReleased = input.mobileTouchDragReleased,
++            .allowInput = true,
++            .requireGameplayReady = false,
++            .hasActiveLootView = false,
++            .onPortraitActivated = nullptr,
++        };
++
++        if (portraitsShown && !input.mobileTouchDragReleased)
++        {
++            GameplayScreenController::handlePartyPortraitInput(context, portraitConfig);
++        }
++
 +        GameplayUiOverlayInputConfig inputConfig = {};
 +        inputConfig.activeEventDialog = context.activeEventDialog().isActive;
 +        inputConfig.characterScreenOpen = context.characterScreenReadOnly().open;
 +        GameplayScreenController::handleSharedOverlayInput(context, input, inputConfig);
++
++        if (portraitsShown && input.mobileTouchDragReleased)
++        {
++            GameplayScreenController::handlePartyPortraitInput(context, portraitConfig);
++        }
 +        GameplayScreenController::handleUtilitySpellOverlayInput(context, input);
 +
 +        // Close on one switches to the other.
