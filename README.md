@@ -3,29 +3,23 @@
 An unofficial build of [OpenYAMM](https://github.com/pjasicek/openyamm), the open rebuild of
 **Might and Magic VI, VII and VIII**, made for dual-screen Android handhelds like the **AYN Thor**.
 
-The game plays on the top screen as usual. The bottom screen becomes a touch companion:
+The game plays on the top screen as usual. The bottom screen shows the game's **own** Journal and Character
+screens, drawn by the game itself, and you use them by touch while you keep playing up top:
 
-- **Map:** the explored map, big. Pinch or use **+ / −** to zoom, drag to look around, double-tap to zoom in on a
-  spot. The arrow is your party. **◎** makes the map follow the party again after you've dragged it. Dungeons show
-  their line map.
-- **Quests:** your current quests.
-- **Notes:** your notes, with buttons to show one kind at a time (Potion, Fountain, Obelisk, Seer, Trainer and so
-  on).
-- **Party:** a card for each party member (portrait, hit points, spell points) and the chosen member's pack and
-  worn items:
-  - Tap a portrait to look at that member's inventory.
-  - Tap an item to see its name.
-  - **Drag** an item to move it in the pack, onto **another portrait** to give it to them, or onto **Worn** to put
-    it on. **Put on** does the same for the item you tapped.
-  - Drag a worn item onto the pack, or tap it and press **Take off**, to take it off.
-  - **Sort pack** tidies the pack.
-- **Awards:** each member's awards.
+- **Journal:** the Map (the same map as the game's, with its zoom buttons and your notes), Quests, Story, Notes and
+  Progress, on the tabs down its side.
+- **Character screen:** the inventory with the party's portraits, plus Stats, Skills and Awards.
+  - **Drag** an item to move it, onto the paper doll to wear it, or onto a portrait to give it.
+  - **Hold** your finger on an item to see its details, just like in the game.
+  - Sort, the Workbench and the bags work as they do in the game.
+- **Switching:** the Journal's **Close** button switches the bottom screen to the Character screen, and the Character
+  screen's **Exit** button switches it back to the Journal.
+- Opening the Journal or the inventory in play (with its key or button) shows it on the bottom screen instead of
+  over the game, so play never stops for it.
 
-Every item change goes through the game's own rules (who can wear what, what fits where), the same as doing it in
-the game's inventory screen. If something doesn't fit or can't be worn, the reason shows on both screens. Nothing
-can get lost: an item with nowhere else to go is handed to the party to give out when there's room.
-
-Your controller keeps controlling the game while you use the touch screen.
+Everything goes through the game's own rules, exactly as on its normal screens. Messages from the bottom screen
+("Pack is Full!") show in the game's status bar up top. Your controller keeps controlling the game while you use the
+touch screen.
 
 ## Download
 
@@ -53,11 +47,12 @@ stay). They follow OpenYAMM's own updates when this build is moved to a newer Op
 `duals.patch` holds every change to OpenYAMM. GitHub Actions (`.github/workflows/build.yml`) downloads OpenYAMM at
 the commit named in the workflow, applies the patch and builds the APK the same way OpenYAMM's own builds are made.
 
-- `game/companion/CompanionBridge.cpp`: reads the map, journal and party for the bottom screen, and runs its item
-  moves through the game's inventory and equip rules, on the game's own thread.
-- `android/.../companion/`: the bottom-screen app (shown with Android's second-display support).
-- Small hooks: one line in the game's frame, the second screen started with the game's window, its own app name and
-  id, and the in-app updater stops offering the official APK.
+- `game/companion/SecondScreen.cpp`: draws the game's Journal and Character screen into a second framebuffer with
+  their own UI state and touch input, on the game's own thread, while play goes on.
+- `android/.../companion/`: gives the game a surface on the second display (Android's second-display support) and
+  passes its touches on.
+- Small hooks: the HUD's view and UI state can be switched for the second screen, one line in the game's frame,
+  its own app name and id, and the in-app updater stops offering the official APK.
 
 ## License
 
