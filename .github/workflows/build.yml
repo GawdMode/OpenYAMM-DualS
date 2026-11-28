@@ -1,0 +1,133 @@
+name: Build OpenYAMM DualS APK
+
+# Downloads OpenYAMM at a fixed commit, applies duals.patch (the second-screen companion: map, journal and party
+# inventory on the AYN Thor's bottom screen), builds the arm64 APK the same way OpenYAMM's own CI does, and publishes
+# it as a GitHub release for direct download on the device.
+#
+# To move to a newer OpenYAMM: change OPENYAMM_COMMIT below and push. If the patch no longer applies, the
+# "Download OpenYAMM and apply the patch" step fails and duals.patch needs refreshing.
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  OPENYAMM_REPO: https://github.com/pjasicek/openyamm
+  OPENYAMM_COMMIT: 77fa3d8287a4fbfaa22649e7e4574d24f14cf647 # pjasicek/openyamm main, 2026-11-26
+  # Throwaway signing key, kept fixed so newer builds install over older ones.
+  DUALS_KEYSTORE_B64: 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
+
+jobs:
+  android:
+    name: Android arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      OPENYAMM_ANDROID_KEYSTORE_PASSWORD: openyamm-duals
+      OPENYAMM_ANDROID_KEY_ALIAS: openyamm
+      OPENYAMM_ANDROID_KEY_PASSWORD: openyamm-duals
+      OPENYAMM_ANDROID_PACKAGE: org.openyamm.duals
+      # A thin APK: its update screen downloads the game content on first start, like the official APK.
+      OPENYAMM_ANDROID_CONTENT: download
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          path: duals
+
+      - name: Download OpenYAMM and apply the patch
+        run: |
+          git init -q openyamm
+          cd openyamm
+          git remote add origin "$OPENYAMM_REPO"
+          # Only what the Android build needs (the game's art is downloaded by the app itself).
+          git sparse-checkout set --no-cone \
+            /CMakeLists.txt /LICENSE /COPYRIGHT /cmake/ /core/ /engine/ /game/ /third_party/cgltf/ /android/ \
+            /packaging/licenses/ /packaging/android_version_code.sh \
+            /tools/openyamm_shaderc_stubs.cpp /tools/cook_sprite_atlases_main.cpp /tools/SpriteAtlasEncode.cpp \
+            /tools/SpriteAtlasEncode.h /tools/TextureBlockEncode.cpp /tools/TextureBlockEncode.h \
+            /tools/cook_model_textures_main.cpp /tools/CookModelGeometry.cpp /tools/CookModelGeometry.h
+          GIT_LFS_SKIP_SMUDGE=1 git fetch -q --depth 1 origin "$OPENYAMM_COMMIT"
+          GIT_LFS_SKIP_SMUDGE=1 git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          git apply --verbose ../duals/duals.patch
+
+      - name: Resolve the version
+        working-directory: openyamm
+        run: |
+          code="$(packaging/android_version_code.sh)"
+          echo "OPENYAMM_ANDROID_VERSION_CODE=$code" >> "$GITHUB_ENV"
+          echo "OPENYAMM_ANDROID_VERSION_NAME=duals-${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: Install the Android NDK
+        run: |
+          ndk_version=28.2.13676358 # Must match ndkVersion in android/app/build.gradle.
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk_version" > /dev/null
+          test -x "$ANDROID_HOME/ndk/$ndk_version/ndk-build"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            openyamm/android/*.gradle
+            openyamm/android/gradle.properties
+            openyamm/android/app/*.gradle
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ninja-build libgl1-mesa-dev libx11-dev libxext-dev
+
+      - name: Write the signing key
+        run: |
+          keystore="$RUNNER_TEMP/duals.jks"
+          echo "$DUALS_KEYSTORE_B64" | base64 -d > "$keystore"
+          echo "OPENYAMM_ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+
+      - name: Build the host shader compiler
+        working-directory: openyamm
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DOPENYAMM_BUILD_DESKTOP_EXECUTABLE=OFF -DOPENYAMM_BUILD_TESTS=OFF \
+            -DOPENYAMM_BUILD_TOOLS=OFF -DSDL_ALSA=OFF -DSDL_JACK=OFF -DSDL_KMSDRM=OFF -DSDL_PIPEWIRE=OFF \
+            -DSDL_PULSEAUDIO=OFF -DSDL_SNDIO=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_WAYLAND=OFF -DSDL_X11=OFF
+          cmake --build build --target openyamm_shaderc
+
+      - name: Build the APK
+        working-directory: openyamm
+        run: android/build_release_apk.sh
+
+      - name: Check the APK
+        working-directory: openyamm
+        run: |
+          apk=android/app-release.apk
+          build_tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$build_tools/apksigner" verify "$apk"
+          "$build_tools/aapt" dump badging "$apk" | grep -Fq "package: name='org.openyamm.duals'"
+          unzip -Z1 "$apk" | grep -Fxq "lib/arm64-v8a/libmain.so"
+          mkdir -p ../out
+          cp "$apk" ../out/OpenYAMM-DualS.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: OpenYAMM DualS build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          body: |
+            Unofficial build of [OpenYAMM](https://github.com/pjasicek/openyamm) (Might and Magic VI, VII and VIII) for dual-screen Android handhelds like the **AYN Thor**: while you play, the bottom screen shows a big map, your quests, notes and awards, and the party's inventory, where you can move, give and equip items by touch.
+
+            **Download:** `OpenYAMM-DualS.apk` below. It installs as a separate app called **OpenYAMM DualS** next to the official OpenYAMM. On first start it downloads the game content, like the official app.
+
+            Not affiliated with OpenYAMM or its developer: please report problems with this build in this repo's [Issues](https://github.com/${{ github.repository }}/issues). Based on OpenYAMM commit `${{ env.OPENYAMM_COMMIT }}`. Licensed under GPL-3.0-or-later; the changes are in [duals.patch](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/duals.patch).
+          files: out/*.apk

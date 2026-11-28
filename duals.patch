@@ -1,0 +1,3235 @@
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index 55baf9464..7245483d1 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -76,7 +76,8 @@ android {
+     ndkVersion "28.2.13676358"
+ 
+     defaultConfig {
+-        applicationId "org.openyamm.android"
++        // OpenYAMM DualS installs beside the official app.
++        applicationId "org.openyamm.duals"
+         minSdk 23
+         targetSdk 35
+         versionCode appVersionCode
+diff --git a/android/app/src/main/cpp/CMakeLists.txt b/android/app/src/main/cpp/CMakeLists.txt
+index 6775f6697..8410f079d 100644
+--- a/android/app/src/main/cpp/CMakeLists.txt
++++ b/android/app/src/main/cpp/CMakeLists.txt
+@@ -33,6 +33,7 @@ endif()
+ 
+ add_library(main SHARED
+     openyamm_android_entry.cpp
++    openyamm_companion_jni.cpp
+ )
+ 
+ target_include_directories(main
+diff --git a/android/app/src/main/cpp/openyamm_companion_jni.cpp b/android/app/src/main/cpp/openyamm_companion_jni.cpp
+new file mode 100644
+index 000000000..a22d6e7ba
+--- /dev/null
++++ b/android/app/src/main/cpp/openyamm_companion_jni.cpp
+@@ -0,0 +1,105 @@
++// The Java side of the second-screen companion (CompanionNative.java) reads the game through these functions.
++// They only touch CompanionBridge's copies, so they are safe on the companion's UI thread.
++
++#include "game/companion/CompanionBridge.h"
++
++#include <jni.h>
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace
++{
++std::string toString(JNIEnv *pEnvironment, jstring text)
++{
++    if (text == nullptr)
++    {
++        return {};
++    }
++
++    const char *pChars = pEnvironment->GetStringUTFChars(text, nullptr);
++    std::string result = pChars != nullptr ? pChars : "";
++
++    if (pChars != nullptr)
++    {
++        pEnvironment->ReleaseStringUTFChars(text, pChars);
++    }
++
++    return result;
++}
++}
++
++extern "C" JNIEXPORT jboolean JNICALL Java_org_openyamm_android_companion_CompanionNative_nativeLive(JNIEnv *, jclass)
++{
++    return OpenYAMM::Game::CompanionBridge::live() ? JNI_TRUE : JNI_FALSE;
++}
++
++// The snapshot's JSON as UTF-8 bytes, preceded by its revision as 8 little-endian bytes; null when unchanged.
++extern "C" JNIEXPORT jbyteArray JNICALL Java_org_openyamm_android_companion_CompanionNative_nativeSnapshot(
++    JNIEnv *pEnvironment, jclass, jlong knownRevision)
++{
++    uint64_t revision = 0;
++    const std::string snapshot =
++        OpenYAMM::Game::CompanionBridge::snapshotIfNewer(static_cast<uint64_t>(knownRevision), revision);
++
++    if (snapshot.empty())
++    {
++        return nullptr;
++    }
++
++    std::vector<jbyte> bytes(8 + snapshot.size());
++
++    for (size_t index = 0; index < 8; ++index)
++    {
++        bytes[index] = static_cast<jbyte>((revision >> (index * 8)) & 0xffu);
++    }
++
++    for (size_t index = 0; index < snapshot.size(); ++index)
++    {
++        bytes[8 + index] = static_cast<jbyte>(snapshot[index]);
++    }
++
++    jbyteArray result = pEnvironment->NewByteArray(static_cast<jsize>(bytes.size()));
++
++    if (result != nullptr)
++    {
++        pEnvironment->SetByteArrayRegion(result, 0, static_cast<jsize>(bytes.size()), bytes.data());
++    }
++
++    return result;
++}
++
++// [width, height, pixels (0xAARRGGBB)...], or null while the game thread is still loading it.
++extern "C" JNIEXPORT jintArray JNICALL Java_org_openyamm_android_companion_CompanionNative_nativeImage(
++    JNIEnv *pEnvironment, jclass, jstring key)
++{
++    int width = 0;
++    int height = 0;
++    std::vector<uint32_t> pixels;
++
++    if (!OpenYAMM::Game::CompanionBridge::image(toString(pEnvironment, key), width, height, pixels)
++        || width <= 0 || height <= 0 || pixels.size() != static_cast<size_t>(width) * static_cast<size_t>(height))
++    {
++        return nullptr;
++    }
++
++    jintArray result = pEnvironment->NewIntArray(static_cast<jsize>(pixels.size() + 2));
++
++    if (result == nullptr)
++    {
++        return nullptr;
++    }
++
++    const jint size[2] = {width, height};
++    pEnvironment->SetIntArrayRegion(result, 0, 2, size);
++    pEnvironment->SetIntArrayRegion(
++        result, 2, static_cast<jsize>(pixels.size()), reinterpret_cast<const jint *>(pixels.data()));
++    return result;
++}
++
++extern "C" JNIEXPORT void JNICALL Java_org_openyamm_android_companion_CompanionNative_nativeCommand(
++    JNIEnv *pEnvironment, jclass, jstring command)
++{
++    OpenYAMM::Game::CompanionBridge::pushCommand(toString(pEnvironment, command));
++}
+diff --git a/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java b/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java
+index 578eb8be3..9104c9c53 100644
+--- a/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java
++++ b/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java
+@@ -13,10 +13,14 @@ import android.view.WindowInsetsController;
+ import android.view.WindowManager;
+ 
+ import org.libsdl.app.SDLActivity;
++import org.openyamm.android.companion.CompanionSecondScreen;
+ 
+ import java.io.IOException;
+ 
+ public class OpenYammActivity extends SDLActivity {
++    // OpenYAMM DualS: the map, journal and inventory companion on a second display (the AYN Thor's bottom screen).
++    private CompanionSecondScreen companionSecondScreen;
++
+     private static final int IMMERSIVE_SYSTEM_UI_FLAGS =
+         View.SYSTEM_UI_FLAG_FULLSCREEN |
+         View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+@@ -58,6 +62,23 @@ public class OpenYammActivity extends SDLActivity {
+         }
+         applyImmersiveMode();
+         installTextInputViewOptions();
++        companionSecondScreen = new CompanionSecondScreen(this);
++    }
++
++    @Override
++    protected void onStart() {
++        super.onStart();
++        if (companionSecondScreen != null) {
++            companionSecondScreen.start();
++        }
++    }
++
++    @Override
++    protected void onStop() {
++        if (companionSecondScreen != null) {
++            companionSecondScreen.stop();
++        }
++        super.onStop();
+     }
+ 
+     @Override
+diff --git a/android/app/src/main/java/org/openyamm/android/OpenYammUpdater.java b/android/app/src/main/java/org/openyamm/android/OpenYammUpdater.java
+index 4dce93f97..29926f614 100644
+--- a/android/app/src/main/java/org/openyamm/android/OpenYammUpdater.java
++++ b/android/app/src/main/java/org/openyamm/android/OpenYammUpdater.java
+@@ -340,7 +340,8 @@ final class OpenYammUpdater {
+     }
+ 
+     static boolean needsApp(Context context, Manifest manifest) {
+-        return manifest.appVersionCode > installedVersionCode(context);
++        // OpenYAMM DualS gets new versions from its own GitHub releases, not the official APK.
++        return false;
+     }
+ 
+     static long downloadSize(Context context, Manifest manifest) {
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/CompanionNative.java b/android/app/src/main/java/org/openyamm/android/companion/CompanionNative.java
+new file mode 100644
+index 000000000..f5733ed92
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/CompanionNative.java
+@@ -0,0 +1,33 @@
++package org.openyamm.android.companion;
++
++/** The game's side of the second-screen companion (game/companion/CompanionBridge, openyamm_companion_jni.cpp). */
++final class CompanionNative {
++    private CompanionNative() {
++    }
++
++    /** True while the game is in gameplay and sending frames. */
++    static native boolean nativeLive();
++
++    /** 8 bytes of revision (little-endian) followed by the snapshot JSON in UTF-8; null when unchanged. */
++    static native byte[] nativeSnapshot(long knownRevision);
++
++    /** [width, height, ARGB pixels...]; null while the game is still loading it. */
++    static native int[] nativeImage(String key);
++
++    static native void nativeCommand(String command);
++
++    static boolean live() {
++        try {
++            return nativeLive();
++        } catch (UnsatisfiedLinkError e) {
++            return false;
++        }
++    }
++
++    static void command(String command) {
++        try {
++            nativeCommand(command);
++        } catch (UnsatisfiedLinkError ignored) {
++        }
++    }
++}
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/CompanionSecondScreen.java b/android/app/src/main/java/org/openyamm/android/companion/CompanionSecondScreen.java
+new file mode 100644
+index 000000000..dc9ad93e6
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/CompanionSecondScreen.java
+@@ -0,0 +1,166 @@
++package org.openyamm.android.companion;
++
++import android.app.Activity;
++import android.app.Presentation;
++import android.content.Context;
++import android.hardware.display.DisplayManager;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Log;
++import android.view.Display;
++import android.view.KeyEvent;
++import android.view.MotionEvent;
++import android.view.WindowManager;
++
++/**
++ * Shows the companion (map, journal, party inventory) on a second display, such as the bottom screen of a
++ * dual-screen handheld (AYN Thor), while the game keeps running on the main display.
++ */
++public final class CompanionSecondScreen implements DisplayManager.DisplayListener {
++    private static final String TAG = "OpenYAMMCompanion";
++
++    private final Activity activity;
++    private final DisplayManager displayManager;
++    private CompanionPresentation presentation;
++    private boolean started;
++    private boolean loggedDisplays;
++
++    public CompanionSecondScreen(Activity activity) {
++        this.activity = activity;
++        this.displayManager = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
++    }
++
++    public void start() {
++        if (started || displayManager == null) {
++            return;
++        }
++        started = true;
++        displayManager.registerDisplayListener(this, new Handler(Looper.getMainLooper()));
++        showIfPossible();
++    }
++
++    public void stop() {
++        if (!started) {
++            return;
++        }
++        started = false;
++        displayManager.unregisterDisplayListener(this);
++        dismiss();
++    }
++
++    private int ownDisplayId() {
++        try {
++            Display display = activity.getWindowManager().getDefaultDisplay();
++            return display != null ? display.getDisplayId() : Display.DEFAULT_DISPLAY;
++        } catch (Throwable t) {
++            return Display.DEFAULT_DISPLAY;
++        }
++    }
++
++    private Display findTargetDisplay() {
++        int ownId = ownDisplayId();
++        Display[] displays = displayManager.getDisplays();
++        if (!loggedDisplays) {
++            loggedDisplays = true;
++            Log.i(TAG, "game is on display " + ownId + ", found " + displays.length + " display(s)");
++            for (Display d : displays) {
++                Log.i(TAG, "display id=" + d.getDisplayId() + " name='" + d.getName() + "' flags=0x"
++                    + Integer.toHexString(d.getFlags()) + " state=" + d.getState());
++            }
++        }
++        for (Display d : displays) {
++            if (d.getDisplayId() != ownId) {
++                return d;
++            }
++        }
++        return null;
++    }
++
++    private void showIfPossible() {
++        if (!started || presentation != null || activity.isFinishing()) {
++            return;
++        }
++        Display display = findTargetDisplay();
++        if (display == null) {
++            return;
++        }
++        try {
++            CompanionPresentation p = new CompanionPresentation(activity, display);
++            p.show();
++            presentation = p;
++            Log.i(TAG, "showing the companion on display " + display.getDisplayId());
++        } catch (Throwable t) {
++            Log.w(TAG, "could not show the companion on display " + display.getDisplayId() + ": " + t);
++            presentation = null;
++        }
++    }
++
++    private void dismiss() {
++        if (presentation != null) {
++            try {
++                presentation.dismiss();
++            } catch (Throwable ignored) {
++            }
++        }
++        presentation = null;
++    }
++
++    @Override
++    public void onDisplayAdded(int displayId) {
++        showIfPossible();
++    }
++
++    @Override
++    public void onDisplayRemoved(int displayId) {
++        if (presentation != null && presentation.getDisplay().getDisplayId() == displayId) {
++            Log.i(TAG, "display " + displayId + " was removed");
++            dismiss();
++        }
++    }
++
++    @Override
++    public void onDisplayChanged(int displayId) {
++    }
++
++    private static final class CompanionPresentation extends Presentation {
++        private final Activity activity;
++        private CompanionView view;
++
++        CompanionPresentation(Activity activity, Display display) {
++            super(activity, display);
++            this.activity = activity;
++        }
++
++        @Override
++        protected void onCreate(Bundle savedInstanceState) {
++            super.onCreate(savedInstanceState);
++            // Never take controller or keyboard focus from the game on the main screen; touch still works.
++            if (getWindow() != null) {
++                getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
++                    | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++            }
++            view = new CompanionView(getContext());
++            setContentView(view);
++        }
++
++        @Override
++        protected void onStop() {
++            if (view != null) {
++                view.release();
++            }
++            super.onStop();
++        }
++
++        // If this window ever does receive controller input, hand it to the game.
++        @Override
++        public boolean dispatchKeyEvent(KeyEvent event) {
++            return activity.dispatchKeyEvent(event);
++        }
++
++        @Override
++        public boolean dispatchGenericMotionEvent(MotionEvent event) {
++            return activity.dispatchGenericMotionEvent(event);
++        }
++    }
++}
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/CompanionView.java b/android/app/src/main/java/org/openyamm/android/companion/CompanionView.java
+new file mode 100644
+index 000000000..e5f21a1a2
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/CompanionView.java
+@@ -0,0 +1,402 @@
++package org.openyamm.android.companion;
++
++import android.content.Context;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.RectF;
++import android.graphics.Typeface;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemClock;
++import android.text.TextUtils;
++import android.view.MotionEvent;
++import android.view.View;
++
++import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Iterator;
++import java.util.Map;
++import java.util.Set;
++
++/** The companion's whole screen: a tab bar and one page under it, redrawn from the latest game snapshot. */
++final class CompanionView extends View {
++    static final int BG = 0xff15110c;
++    static final int PANEL = 0xff221b13;
++    static final int PANEL_LIGHT = 0xff2d2419;
++    static final int LINE = 0xff4b3d29;
++    static final int GOLD = 0xffd9b25c;
++    static final int TEXT = 0xffeadfc8;
++    static final int DIM = 0xff9c8c6e;
++    static final int HEALTH = 0xffb8402f;
++    static final int MANA = 0xff3f74c9;
++    static final int GOOD = 0xff62b25a;
++    static final int BAD = 0xffc24a3a;
++
++    private static final long POLL_MS = 100;
++    private static final String[] TAB_NAMES = {"Map", "Quests", "Notes", "Party", "Awards"};
++    static final int TAB_MAP = 0;
++    static final int TAB_QUESTS = 1;
++    static final int TAB_NOTES = 2;
++    static final int TAB_PARTY = 3;
++    static final int TAB_AWARDS = 4;
++
++    final float dp;
++    final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
++    final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
++    final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
++    final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
++    final Paint pixelPaint = new Paint();
++    final Images images = new Images();
++
++    private final Handler handler = new Handler(Looper.getMainLooper());
++    private final Runnable poll = new Runnable() {
++        @Override
++        public void run() {
++            pollGame();
++            handler.postDelayed(this, POLL_MS);
++        }
++    };
++
++    Snapshot snapshot;
++    private long revision = -1;
++    private boolean live;
++    private int tab = TAB_MAP;
++    private String toast = "";
++    private long toastUntil;
++    private int lastStatusSeq = -1;
++    private boolean released;
++
++    private final MapPage mapPage;
++    private final ListPage questsPage;
++    private final ListPage notesPage;
++    private final ListPage awardsPage;
++    private final PartyPage partyPage;
++    private Page touchPage;
++
++    CompanionView(Context context) {
++        super(context);
++        dp = context.getResources().getDisplayMetrics().density;
++        stroke.setStyle(Paint.Style.STROKE);
++        text.setColor(TEXT);
++        mapPage = new MapPage(this);
++        questsPage = new ListPage(this, ListPage.KIND_QUESTS);
++        notesPage = new ListPage(this, ListPage.KIND_NOTES);
++        awardsPage = new ListPage(this, ListPage.KIND_AWARDS);
++        partyPage = new PartyPage(this);
++        setKeepScreenOn(true);
++        handler.post(poll);
++    }
++
++    void release() {
++        released = true;
++        handler.removeCallbacks(poll);
++    }
++
++    private void pollGame() {
++        if (released) {
++            return;
++        }
++        boolean wasLive = live;
++        live = CompanionNative.live();
++        boolean changed = wasLive != live;
++        try {
++            byte[] bytes = CompanionNative.nativeSnapshot(revision);
++            if (bytes != null && bytes.length > 8) {
++                long newRevision = 0;
++                for (int i = 7; i >= 0; i--) {
++                    newRevision = (newRevision << 8) | (bytes[i] & 0xffL);
++                }
++                Snapshot parsed = Snapshot.parse(new String(bytes, 8, bytes.length - 8, StandardCharsets.UTF_8));
++                revision = newRevision;
++                onSnapshot(parsed);
++                changed = true;
++            }
++        } catch (UnsatisfiedLinkError e) {
++            // The game library is not loaded yet.
++        } catch (Exception e) {
++            android.util.Log.w("OpenYAMMCompanion", "bad snapshot: " + e);
++        }
++        if (images.retryPending()) {
++            changed = true;
++        }
++        if (toastUntil != 0 && SystemClock.uptimeMillis() > toastUntil) {
++            toastUntil = 0;
++            changed = true;
++        }
++        if (changed) {
++            invalidate();
++        }
++    }
++
++    private void onSnapshot(Snapshot parsed) {
++        Snapshot old = snapshot;
++        snapshot = parsed;
++        if (lastStatusSeq >= 0 && parsed.statusSeq != lastStatusSeq && !TextUtils.isEmpty(parsed.status)) {
++            showToast(parsed.status);
++        }
++        lastStatusSeq = parsed.statusSeq;
++        questsPage.onSnapshot(old, parsed);
++        notesPage.onSnapshot(old, parsed);
++        awardsPage.onSnapshot(old, parsed);
++        partyPage.onSnapshot(old, parsed);
++        images.keepOnlyMap(parsed.mapImage);
++    }
++
++    void showToast(String message) {
++        toast = message;
++        toastUntil = SystemClock.uptimeMillis() + 2500;
++        invalidate();
++    }
++
++    void sendCommand(String command) {
++        CompanionNative.command(command);
++    }
++
++    float tabBarHeight() {
++        return Math.max(52 * dp, getHeight() * 0.075f);
++    }
++
++    private Page page() {
++        switch (tab) {
++            case TAB_QUESTS:
++                return questsPage;
++            case TAB_NOTES:
++                return notesPage;
++            case TAB_PARTY:
++                return partyPage;
++            case TAB_AWARDS:
++                return awardsPage;
++            default:
++                return mapPage;
++        }
++    }
++
++    @Override
++    protected void onDraw(Canvas canvas) {
++        int w = getWidth();
++        int h = getHeight();
++        canvas.drawColor(BG);
++        float bar = tabBarHeight();
++        drawTabs(canvas, w, bar);
++
++        RectF area = new RectF(0, bar, w, h);
++        if (snapshot != null) {
++            canvas.save();
++            canvas.clipRect(area);
++            page().draw(canvas, area);
++            canvas.restore();
++        }
++
++        if (!live || snapshot == null) {
++            fill.setColor(0xcc000000);
++            canvas.drawRect(area, fill);
++            drawCentered(canvas, snapshot == null ? "Waiting for the game…" : "Paused — back in the menu",
++                area.centerX(), area.centerY(), 20 * dp, DIM, false);
++        }
++
++        if (toastUntil != 0) {
++            drawToast(canvas, w, h);
++        }
++    }
++
++    private void drawTabs(Canvas canvas, int w, float bar) {
++        fill.setColor(PANEL);
++        canvas.drawRect(0, 0, w, bar, fill);
++        float tabW = (float) w / TAB_NAMES.length;
++        for (int i = 0; i < TAB_NAMES.length; i++) {
++            float x = i * tabW;
++            boolean selected = i == tab;
++            if (selected) {
++                fill.setColor(PANEL_LIGHT);
++                canvas.drawRect(x, 0, x + tabW, bar, fill);
++                fill.setColor(GOLD);
++                canvas.drawRect(x, bar - 3 * dp, x + tabW, bar, fill);
++            }
++            drawCentered(canvas, TAB_NAMES[i], x + tabW / 2, bar / 2, 17 * dp, selected ? GOLD : DIM, true);
++        }
++        fill.setColor(LINE);
++        canvas.drawRect(0, bar - 1, w, bar, fill);
++    }
++
++    private void drawToast(Canvas canvas, int w, int h) {
++        text.setTextSize(17 * dp);
++        text.setTypeface(Typeface.DEFAULT_BOLD);
++        float tw = text.measureText(toast);
++        float padX = 18 * dp;
++        float boxH = 44 * dp;
++        RectF box = new RectF(w / 2f - tw / 2 - padX, h - boxH - 16 * dp, w / 2f + tw / 2 + padX, h - 16 * dp);
++        fill.setColor(0xee2b2116);
++        canvas.drawRoundRect(box, 10 * dp, 10 * dp, fill);
++        stroke.setColor(GOLD);
++        stroke.setStrokeWidth(1.5f * dp);
++        canvas.drawRoundRect(box, 10 * dp, 10 * dp, stroke);
++        drawCentered(canvas, toast, box.centerX(), box.centerY(), 17 * dp, TEXT, true);
++    }
++
++    void drawCentered(Canvas canvas, String s, float cx, float cy, float size, int color, boolean bold) {
++        text.setTextSize(size);
++        text.setColor(color);
++        text.setTypeface(bold ? Typeface.create(Typeface.SERIF, Typeface.BOLD) : Typeface.SERIF);
++        text.setTextAlign(Paint.Align.CENTER);
++        Paint.FontMetrics fm = text.getFontMetrics();
++        canvas.drawText(s, cx, cy - (fm.ascent + fm.descent) / 2, text);
++        text.setTextAlign(Paint.Align.LEFT);
++    }
++
++    void drawLeft(Canvas canvas, String s, float x, float cy, float size, int color, boolean bold, float maxWidth) {
++        text.setTextSize(size);
++        text.setColor(color);
++        text.setTypeface(bold ? Typeface.create(Typeface.SERIF, Typeface.BOLD) : Typeface.SERIF);
++        text.setTextAlign(Paint.Align.LEFT);
++        String shown = maxWidth > 0
++            ? TextUtils.ellipsize(s, new android.text.TextPaint(text), maxWidth, TextUtils.TruncateAt.END).toString()
++            : s;
++        Paint.FontMetrics fm = text.getFontMetrics();
++        canvas.drawText(shown, x, cy - (fm.ascent + fm.descent) / 2, text);
++    }
++
++    void drawButton(Canvas canvas, RectF r, String label, boolean enabled) {
++        fill.setColor(enabled ? 0xff3a2e1f : 0xff241d15);
++        canvas.drawRoundRect(r, 8 * dp, 8 * dp, fill);
++        stroke.setColor(enabled ? GOLD : LINE);
++        stroke.setStrokeWidth(1.5f * dp);
++        canvas.drawRoundRect(r, 8 * dp, 8 * dp, stroke);
++        drawCentered(canvas, label, r.centerX(), r.centerY(), 16 * dp, enabled ? TEXT : DIM, true);
++    }
++
++    /** Draws an image scaled to fit the box, keeping its proportions, crisp (the game's art is pixel art). */
++    void drawFit(Canvas canvas, Bitmap bitmap, RectF box, int alpha) {
++        if (bitmap == null) {
++            return;
++        }
++        float s = Math.min(box.width() / bitmap.getWidth(), box.height() / bitmap.getHeight());
++        float w = bitmap.getWidth() * s;
++        float h = bitmap.getHeight() * s;
++        RectF dst = new RectF(box.centerX() - w / 2, box.centerY() - h / 2, box.centerX() + w / 2,
++            box.centerY() + h / 2);
++        Paint p = s >= 1.5f ? pixelPaint : bitmapPaint;
++        p.setAlpha(alpha);
++        canvas.drawBitmap(bitmap, null, dst, p);
++        p.setAlpha(255);
++    }
++
++    @Override
++    public boolean onTouchEvent(MotionEvent event) {
++        float bar = tabBarHeight();
++        int action = event.getActionMasked();
++        if (action == MotionEvent.ACTION_DOWN) {
++            if (event.getY() < bar) {
++                int index = (int) (event.getX() / (getWidth() / (float) TAB_NAMES.length));
++                tab = Math.max(0, Math.min(TAB_NAMES.length - 1, index));
++                touchPage = null;
++                invalidate();
++                return true;
++            }
++            touchPage = snapshot != null && live ? page() : null;
++        }
++        if (touchPage != null) {
++            RectF area = new RectF(0, bar, getWidth(), getHeight());
++            touchPage.onTouch(event, area);
++            invalidate();
++        }
++        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
++            touchPage = null;
++        }
++        return true;
++    }
++
++    @Override
++    public void computeScroll() {
++        if (snapshot != null && page().animate()) {
++            postInvalidateOnAnimation();
++        }
++    }
++
++    /** A page under the tab bar. Touch coordinates are the view's. */
++    abstract static class Page {
++        abstract void draw(Canvas canvas, RectF area);
++
++        abstract void onTouch(MotionEvent event, RectF area);
++
++        void onSnapshot(Snapshot old, Snapshot fresh) {
++        }
++
++        /** True while the page is still animating (a fling). */
++        boolean animate() {
++            return false;
++        }
++    }
++
++    /** The game's pictures, fetched from the game thread on first use. */
++    final class Images {
++        private final Map<String, Bitmap> bitmaps = new HashMap<>();
++        private final Set<String> pending = new HashSet<>();
++
++        Bitmap get(String key) {
++            if (key == null || key.isEmpty()) {
++                return null;
++            }
++            Bitmap bitmap = bitmaps.get(key);
++            if (bitmap != null) {
++                return bitmap;
++            }
++            if (pending.contains(key)) {
++                return null;
++            }
++            return load(key);
++        }
++
++        private Bitmap load(String key) {
++            int[] data;
++            try {
++                data = CompanionNative.nativeImage(key);
++            } catch (UnsatisfiedLinkError e) {
++                data = null;
++            }
++            if (data == null || data.length < 2 || data[0] <= 0 || data[1] <= 0
++                || data.length < 2 + data[0] * data[1]) {
++                pending.add(key);
++                return null;
++            }
++            Bitmap bitmap = Bitmap.createBitmap(data, 2, data[0], data[0], data[1], Bitmap.Config.ARGB_8888);
++            bitmaps.put(key, bitmap);
++            pending.remove(key);
++            return bitmap;
++        }
++
++        /** Tries the images that were not ready yet again; true when one arrived. */
++        boolean retryPending() {
++            if (pending.isEmpty()) {
++                return false;
++            }
++            boolean any = false;
++            for (String key : new HashSet<>(pending)) {
++                pending.remove(key);
++                if (load(key) != null) {
++                    any = true;
++                }
++            }
++            return any;
++        }
++
++        void keepOnlyMap(String currentMap) {
++            Iterator<Map.Entry<String, Bitmap>> it = bitmaps.entrySet().iterator();
++            while (it.hasNext()) {
++                Map.Entry<String, Bitmap> e = it.next();
++                if (e.getKey().startsWith("map#") && !e.getKey().equals(currentMap)
++                    && !e.getKey().equals(mapPage.shownMapKey())) {
++                    it.remove();
++                }
++            }
++            Iterator<String> waiting = pending.iterator();
++            while (waiting.hasNext()) {
++                String key = waiting.next();
++                if (key.startsWith("map#") && !key.equals(currentMap)) {
++                    waiting.remove();
++                }
++            }
++        }
++    }
++}
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/ListPage.java b/android/app/src/main/java/org/openyamm/android/companion/ListPage.java
+new file mode 100644
+index 000000000..ebe77642c
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/ListPage.java
+@@ -0,0 +1,275 @@
++package org.openyamm.android.companion;
++
++import android.graphics.Canvas;
++import android.graphics.RectF;
++import android.graphics.Typeface;
++import android.text.Layout;
++import android.text.StaticLayout;
++import android.text.TextPaint;
++import android.view.GestureDetector;
++import android.view.MotionEvent;
++import android.widget.OverScroller;
++
++import java.util.ArrayList;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Set;
++
++/** A scrolling list of text cards: the current quests, the notes (filtered by category) or each member's awards. */
++final class ListPage extends CompanionView.Page {
++    static final int KIND_QUESTS = 0;
++    static final int KIND_NOTES = 1;
++    static final int KIND_AWARDS = 2;
++
++    private static final String ALL = "All";
++
++    private static final class Entry {
++        final String heading;
++        final String body;
++        StaticLayout layout;
++
++        Entry(String heading, String body) {
++            this.heading = heading;
++            this.body = body;
++        }
++    }
++
++    private final CompanionView view;
++    private final int kind;
++    private final List<Entry> entries = new ArrayList<>();
++    private final List<String> categories = new ArrayList<>();
++    private final List<RectF> categoryRects = new ArrayList<>();
++    private String category = ALL;
++    private final TextPaint bodyPaint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
++    private int layoutWidth = -1;
++    private float scrollY;
++    private float contentHeight;
++    private float viewHeight;
++    private final OverScroller scroller;
++    private final GestureDetector gestures;
++    private Snapshot source;
++
++    ListPage(CompanionView view, int kind) {
++        this.view = view;
++        this.kind = kind;
++        scroller = new OverScroller(view.getContext());
++        bodyPaint.setColor(CompanionView.TEXT);
++        bodyPaint.setTypeface(Typeface.SERIF);
++        gestures = new GestureDetector(view.getContext(), new GestureDetector.SimpleOnGestureListener() {
++            @Override
++            public boolean onDown(MotionEvent e) {
++                scroller.forceFinished(true);
++                return true;
++            }
++
++            @Override
++            public boolean onScroll(MotionEvent e1, MotionEvent e2, float dx, float dy) {
++                scrollY = clampScroll(scrollY + dy);
++                return true;
++            }
++
++            @Override
++            public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
++                scroller.fling(0, (int) scrollY, 0, (int) -vy, 0, 0, 0, (int) maxScroll());
++                ListPage.this.view.postInvalidateOnAnimation();
++                return true;
++            }
++        });
++    }
++
++    @Override
++    void onSnapshot(Snapshot old, Snapshot fresh) {
++        source = fresh;
++        // The snapshot changes whenever the party moves: only rebuild when this page's own text changed.
++        List<String> signature = signature(fresh);
++        if (signature.equals(lastSignature)) {
++            return;
++        }
++        lastSignature = signature;
++        rebuild();
++    }
++
++    private List<String> lastSignature;
++
++    private List<String> signature(Snapshot s) {
++        List<String> out = new ArrayList<>();
++        if (kind == KIND_QUESTS) {
++            out.addAll(s.quests);
++        } else if (kind == KIND_NOTES) {
++            for (Snapshot.Note note : s.notes) {
++                out.add(note.category);
++                out.add(note.text);
++            }
++        } else {
++            for (Snapshot.Member member : s.members) {
++                out.add(member.name);
++                out.addAll(member.awards);
++            }
++        }
++        return out;
++    }
++
++    private void rebuild() {
++        entries.clear();
++        categories.clear();
++        if (source == null) {
++            return;
++        }
++        if (kind == KIND_QUESTS) {
++            for (String quest : source.quests) {
++                entries.add(new Entry(null, quest));
++            }
++        } else if (kind == KIND_NOTES) {
++            Set<String> seen = new LinkedHashSet<>();
++            seen.add(ALL);
++            for (Snapshot.Note note : source.notes) {
++                seen.add(note.category);
++            }
++            categories.addAll(seen);
++            if (!categories.contains(category)) {
++                category = ALL;
++            }
++            for (Snapshot.Note note : source.notes) {
++                if (category.equals(ALL) || category.equals(note.category)) {
++                    entries.add(new Entry(category.equals(ALL) ? note.category : null, note.text));
++                }
++            }
++        } else {
++            for (Snapshot.Member member : source.members) {
++                StringBuilder body = new StringBuilder();
++                for (String award : member.awards) {
++                    if (body.length() > 0) {
++                        body.append('\n');
++                    }
++                    body.append("• ").append(award);
++                }
++                entries.add(new Entry(member.name, body.length() > 0 ? body.toString() : "No awards yet"));
++            }
++        }
++        layoutWidth = -1;
++    }
++
++    private float chipsHeight() {
++        return kind == KIND_NOTES ? 58 * view.dp : 0;
++    }
++
++    private void layout(int width) {
++        if (width == layoutWidth) {
++            return;
++        }
++        layoutWidth = width;
++        bodyPaint.setTextSize(18 * view.dp);
++        for (Entry e : entries) {
++            e.layout = StaticLayout.Builder.obtain(e.body, 0, e.body.length(), bodyPaint, Math.max(1, width))
++                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
++                .setLineSpacing(0, 1.12f)
++                .build();
++        }
++    }
++
++    private float maxScroll() {
++        return Math.max(0, contentHeight - viewHeight);
++    }
++
++    private float clampScroll(float y) {
++        return Math.max(0, Math.min(maxScroll(), y));
++    }
++
++    @Override
++    boolean animate() {
++        if (scroller.computeScrollOffset()) {
++            scrollY = clampScroll(scroller.getCurrY());
++            return true;
++        }
++        return false;
++    }
++
++    @Override
++    void draw(Canvas canvas, RectF area) {
++        float dp = view.dp;
++        float pad = 16 * dp;
++        float cardPad = 14 * dp;
++        float headingH = 28 * dp;
++        float gap = 12 * dp;
++        float chips = chipsHeight();
++        RectF list = new RectF(area.left, area.top + chips, area.right, area.bottom);
++        viewHeight = list.height();
++        int textWidth = (int) (list.width() - pad * 2 - cardPad * 2);
++        layout(textWidth);
++
++        if (kind == KIND_NOTES) {
++            drawChips(canvas, area, chips);
++        }
++
++        canvas.save();
++        canvas.clipRect(list);
++        float y = list.top + pad - scrollY;
++        if (entries.isEmpty()) {
++            String empty = kind == KIND_QUESTS ? "No current quests" : kind == KIND_NOTES ? "No notes yet" : "";
++            view.drawCentered(canvas, empty, list.centerX(), list.centerY(), 20 * dp, CompanionView.DIM, false);
++        }
++        for (Entry e : entries) {
++            float h = cardPad * 2 + e.layout.getHeight() + (e.heading != null ? headingH : 0);
++            if (y + h >= list.top && y <= list.bottom) {
++                RectF card = new RectF(list.left + pad, y, list.right - pad, y + h);
++                view.fill.setColor(CompanionView.PANEL);
++                canvas.drawRoundRect(card, 10 * dp, 10 * dp, view.fill);
++                view.fill.setColor(CompanionView.GOLD);
++                canvas.drawRect(card.left, card.top + 8 * dp, card.left + 3 * dp, card.bottom - 8 * dp, view.fill);
++                float ty = y + cardPad;
++                if (e.heading != null) {
++                    view.drawLeft(canvas, e.heading, card.left + cardPad, ty + headingH / 2 - 2 * dp, 17 * dp,
++                        CompanionView.GOLD, true, card.width() - cardPad * 2);
++                    ty += headingH;
++                }
++                canvas.save();
++                canvas.translate(card.left + cardPad, ty);
++                e.layout.draw(canvas);
++                canvas.restore();
++            }
++            y += h + gap;
++        }
++        contentHeight = y + scrollY - list.top + pad - gap;
++        scrollY = clampScroll(scrollY);
++        canvas.restore();
++    }
++
++    private void drawChips(Canvas canvas, RectF area, float chips) {
++        float dp = view.dp;
++        categoryRects.clear();
++        float x = area.left + 12 * dp;
++        float cy = area.top + chips / 2;
++        for (String c : categories) {
++            view.text.setTextSize(16 * dp);
++            float w = view.text.measureText(c) + 28 * dp;
++            RectF r = new RectF(x, cy - 19 * dp, x + w, cy + 19 * dp);
++            boolean selected = c.equals(category);
++            view.fill.setColor(selected ? 0xff4a3a22 : CompanionView.PANEL);
++            canvas.drawRoundRect(r, 19 * dp, 19 * dp, view.fill);
++            view.stroke.setColor(selected ? CompanionView.GOLD : CompanionView.LINE);
++            view.stroke.setStrokeWidth(1.5f * dp);
++            canvas.drawRoundRect(r, 19 * dp, 19 * dp, view.stroke);
++            view.drawCentered(canvas, c, r.centerX(), r.centerY(), 16 * dp,
++                selected ? CompanionView.GOLD : CompanionView.TEXT, selected);
++            categoryRects.add(r);
++            x += w + 8 * dp;
++        }
++    }
++
++    @Override
++    void onTouch(MotionEvent event, RectF area) {
++        if (kind == KIND_NOTES && event.getActionMasked() == MotionEvent.ACTION_DOWN
++            && event.getY() < area.top + chipsHeight()) {
++            for (int i = 0; i < categoryRects.size(); i++) {
++                if (categoryRects.get(i).contains(event.getX(), event.getY())) {
++                    category = categories.get(i);
++                    scrollY = 0;
++                    rebuild();
++                    return;
++                }
++            }
++            return;
++        }
++        gestures.onTouchEvent(event);
++    }
++}
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/MapPage.java b/android/app/src/main/java/org/openyamm/android/companion/MapPage.java
+new file mode 100644
+index 000000000..9d6370f45
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/MapPage.java
+@@ -0,0 +1,254 @@
++package org.openyamm.android.companion;
++
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.Path;
++import android.graphics.RectF;
++import android.view.GestureDetector;
++import android.view.MotionEvent;
++import android.view.ScaleGestureDetector;
++
++/** The big journal map: the explored map image (or an indoor line map), the party arrow, pinch zoom and pan. */
++final class MapPage extends CompanionView.Page {
++    private static final float MAX_ZOOM = 8f;
++    private static final float VECTOR_SIZE = 1000f;
++
++    private final CompanionView view;
++    private final ScaleGestureDetector scaleDetector;
++    private final GestureDetector gestureDetector;
++    private final Path arrow = new Path();
++    private final Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++
++    private float zoom = 1f;
++    // The map point (in image pixels) at the centre of the page.
++    private float centerX = Float.NaN;
++    private float centerY = Float.NaN;
++    private boolean follow = true;
++    private Bitmap shownBitmap;
++    private String shownKey = "";
++    private RectF followButton = new RectF();
++    private RectF zoomInButton = new RectF();
++    private RectF zoomOutButton = new RectF();
++    private RectF lastArea = new RectF();
++
++    MapPage(CompanionView view) {
++        this.view = view;
++        linePaint.setStyle(Paint.Style.STROKE);
++        scaleDetector = new ScaleGestureDetector(view.getContext(), new ScaleGestureDetector.SimpleOnScaleGestureListener() {
++            @Override
++            public boolean onScale(ScaleGestureDetector detector) {
++                zoomAround(detector.getScaleFactor(), detector.getFocusX(), detector.getFocusY());
++                return true;
++            }
++        });
++        gestureDetector = new GestureDetector(view.getContext(), new GestureDetector.SimpleOnGestureListener() {
++            @Override
++            public boolean onDown(MotionEvent e) {
++                return true;
++            }
++
++            @Override
++            public boolean onScroll(MotionEvent e1, MotionEvent e2, float dx, float dy) {
++                if (scaleDetector.isInProgress()) {
++                    return true;
++                }
++                float s = scale();
++                if (s > 0) {
++                    follow = false;
++                    centerX += dx / s;
++                    centerY += dy / s;
++                }
++                return true;
++            }
++
++            @Override
++            public boolean onDoubleTap(MotionEvent e) {
++                zoomAround(zoom < 2.5f ? 3f / zoom : 1f / zoom, e.getX(), e.getY());
++                return true;
++            }
++        });
++    }
++
++    String shownMapKey() {
++        return shownKey;
++    }
++
++    private float sourceWidth() {
++        return isVector() ? VECTOR_SIZE : (shownBitmap != null ? shownBitmap.getWidth() : 0);
++    }
++
++    private float sourceHeight() {
++        return isVector() ? VECTOR_SIZE : (shownBitmap != null ? shownBitmap.getHeight() : 0);
++    }
++
++    private boolean isVector() {
++        return view.snapshot != null && "vector".equals(view.snapshot.mapKind);
++    }
++
++    private float fitScale(RectF area) {
++        float w = sourceWidth();
++        float h = sourceHeight();
++        if (w <= 0 || h <= 0) {
++            return 0;
++        }
++        return Math.min(area.width() / w, area.height() / h);
++    }
++
++    private float scale() {
++        return fitScale(lastArea) * zoom;
++    }
++
++    private void zoomAround(float factor, float fx, float fy) {
++        float s = scale();
++        if (s <= 0) {
++            return;
++        }
++        float newZoom = Math.max(1f, Math.min(MAX_ZOOM, zoom * factor));
++        // Keep the map point under the fingers in place (unless following the party).
++        float mapX = centerX + (fx - lastArea.centerX()) / s;
++        float mapY = centerY + (fy - lastArea.centerY()) / s;
++        zoom = newZoom;
++        float ns = scale();
++        if (!follow) {
++            centerX = mapX - (fx - lastArea.centerX()) / ns;
++            centerY = mapY - (fy - lastArea.centerY()) / ns;
++        }
++    }
++
++    @Override
++    void draw(Canvas canvas, RectF area) {
++        lastArea = new RectF(area);
++        Snapshot s = view.snapshot;
++        float dp = view.dp;
++
++        Bitmap latest = view.images.get(s.mapImage);
++        if (latest != null) {
++            shownBitmap = latest;
++            shownKey = s.mapImage;
++        } else if (!"image".equals(s.mapKind)) {
++            shownBitmap = null;
++            shownKey = "";
++        }
++
++        float w = sourceWidth();
++        float h = sourceHeight();
++        if (w <= 0 || h <= 0) {
++            view.drawCentered(canvas, "image".equals(s.mapKind) ? "Loading the map…" : "No map here",
++                area.centerX(), area.centerY(), 20 * dp, CompanionView.DIM, false);
++            drawTitle(canvas, area, s);
++            return;
++        }
++
++        float partyX = s.partyU * w;
++        float partyY = s.partyV * h;
++        if (follow || Float.isNaN(centerX)) {
++            centerX = partyX;
++            centerY = partyY;
++        }
++        float sc = scale();
++        // Keep the map on the page.
++        float halfW = area.width() / 2 / sc;
++        float halfH = area.height() / 2 / sc;
++        centerX = halfW * 2 >= w ? w / 2 : Math.max(halfW, Math.min(w - halfW, centerX));
++        centerY = halfH * 2 >= h ? h / 2 : Math.max(halfH, Math.min(h - halfH, centerY));
++
++        float left = area.centerX() - centerX * sc;
++        float top = area.centerY() - centerY * sc;
++
++        if (isVector()) {
++            view.fill.setColor(0xff101820);
++            canvas.drawRect(left, top, left + w * sc, top + h * sc, view.fill);
++            linePaint.setStrokeWidth(Math.max(1.5f, 1.2f * dp * (float) Math.sqrt(zoom)));
++            float[] lines = s.lines;
++            for (int i = 0; i + 3 < lines.length; i += 4) {
++                linePaint.setColor(s.lineColors[i / 4]);
++                canvas.drawLine(left + lines[i] * w * sc, top + lines[i + 1] * h * sc,
++                    left + lines[i + 2] * w * sc, top + lines[i + 3] * h * sc, linePaint);
++            }
++        } else {
++            Paint p = sc >= 1.5f ? view.pixelPaint : view.bitmapPaint;
++            canvas.drawBitmap(shownBitmap, null, new RectF(left, top, left + w * sc, top + h * sc), p);
++        }
++
++        drawArrow(canvas, left + partyX * sc, top + partyY * sc, s.yaw, dp);
++        drawTitle(canvas, area, s);
++
++        float b = 56 * dp;
++        float m = 14 * dp;
++        zoomInButton = new RectF(area.right - m - b, area.bottom - m - b * 3 - m * 2, area.right - m,
++            area.bottom - m - b * 2 - m * 2);
++        zoomOutButton = new RectF(area.right - m - b, area.bottom - m - b * 2 - m, area.right - m,
++            area.bottom - m - b - m);
++        followButton = new RectF(area.right - m - b, area.bottom - m - b, area.right - m, area.bottom - m);
++        drawRoundButton(canvas, zoomInButton, "+", true);
++        drawRoundButton(canvas, zoomOutButton, "−", zoom > 1.01f);
++        drawRoundButton(canvas, followButton, "◎", !follow);
++    }
++
++    private void drawRoundButton(Canvas canvas, RectF r, String label, boolean active) {
++        view.fill.setColor(0xdd221b13);
++        canvas.drawOval(r, view.fill);
++        view.stroke.setColor(active ? CompanionView.GOLD : CompanionView.LINE);
++        view.stroke.setStrokeWidth(2 * view.dp);
++        canvas.drawOval(r, view.stroke);
++        view.drawCentered(canvas, label, r.centerX(), r.centerY(), 26 * view.dp,
++            active ? CompanionView.GOLD : CompanionView.DIM, true);
++    }
++
++    private void drawTitle(Canvas canvas, RectF area, Snapshot s) {
++        if (s.mapName.isEmpty()) {
++            return;
++        }
++        float dp = view.dp;
++        view.text.setTextSize(19 * dp);
++        float tw = view.text.measureText(s.mapName);
++        RectF r = new RectF(area.left + 12 * dp, area.top + 12 * dp, area.left + 12 * dp + tw + 32 * dp,
++            area.top + 52 * dp);
++        view.fill.setColor(0xcc15110c);
++        canvas.drawRoundRect(r, 8 * dp, 8 * dp, view.fill);
++        view.drawCentered(canvas, s.mapName, r.centerX(), r.centerY(), 19 * dp, CompanionView.GOLD, true);
++    }
++
++    // The party's heading, in the convention of the game's map arrows: yaw 0 points right, positive turns up.
++    private void drawArrow(Canvas canvas, float x, float y, float yaw, float dp) {
++        float size = 16 * dp;
++        float dx = (float) Math.cos(yaw);
++        float dy = (float) -Math.sin(yaw);
++        float px = -dy;
++        float py = dx;
++        arrow.reset();
++        arrow.moveTo(x + dx * size, y + dy * size);
++        arrow.lineTo(x - dx * size * 0.7f + px * size * 0.65f, y - dy * size * 0.7f + py * size * 0.65f);
++        arrow.lineTo(x - dx * size * 0.35f, y - dy * size * 0.35f);
++        arrow.lineTo(x - dx * size * 0.7f - px * size * 0.65f, y - dy * size * 0.7f - py * size * 0.65f);
++        arrow.close();
++        view.fill.setColor(0xfff3d36b);
++        canvas.drawPath(arrow, view.fill);
++        view.stroke.setColor(0xff000000);
++        view.stroke.setStrokeWidth(2 * dp);
++        canvas.drawPath(arrow, view.stroke);
++    }
++
++    @Override
++    void onTouch(MotionEvent event, RectF area) {
++        if (event.getActionMasked() == MotionEvent.ACTION_UP && event.getPointerCount() == 1) {
++            float x = event.getX();
++            float y = event.getY();
++            if (followButton.contains(x, y)) {
++                follow = true;
++                return;
++            }
++            if (zoomInButton.contains(x, y)) {
++                zoomAround(1.6f, area.centerX(), area.centerY());
++                return;
++            }
++            if (zoomOutButton.contains(x, y)) {
++                zoomAround(1f / 1.6f, area.centerX(), area.centerY());
++                return;
++            }
++        }
++        scaleDetector.onTouchEvent(event);
++        gestureDetector.onTouchEvent(event);
++    }
++}
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/PartyPage.java b/android/app/src/main/java/org/openyamm/android/companion/PartyPage.java
+new file mode 100644
+index 000000000..1e3731249
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/PartyPage.java
+@@ -0,0 +1,550 @@
++package org.openyamm.android.companion;
++
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.RectF;
++import android.view.MotionEvent;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * The party's inventories: a card per member (portrait, hit points, spell points), the chosen member's pack and
++ * what they wear. Drag an item to move it in the pack, onto a portrait to give it, or onto the worn list to put it
++ * on; drag a worn item onto the pack to take it off. Every change goes through the game's own inventory rules.
++ */
++final class PartyPage extends CompanionView.Page {
++    private static final int GRID_COLUMNS = 14;
++    private static final int GRID_ROWS = 9;
++
++    private final CompanionView view;
++
++    private int member = -1;
++    // The chosen item: a pack item by its top-left cell, or a worn one by its slot.
++    private boolean selectedWorn;
++    private int selectedX = -1;
++    private int selectedY = -1;
++    private String selectedSlot = "";
++
++    // Layout from the last draw.
++    private final List<RectF> cardRects = new ArrayList<>();
++    private final List<RectF> wornRects = new ArrayList<>();
++    private final List<Snapshot.Item> wornItems = new ArrayList<>();
++    private RectF gridRect = new RectF();
++    private RectF wornPanel = new RectF();
++    private float cell = 1;
++    private RectF equipButton = new RectF();
++    private RectF unequipButton = new RectF();
++    private RectF sortButton = new RectF();
++
++    // Touch.
++    private float downX;
++    private float downY;
++    private Snapshot.Item pressedItem;
++    private boolean pressedWorn;
++    private boolean dragging;
++    private float grabX;
++    private float grabY;
++    private float dragX;
++    private float dragY;
++
++    PartyPage(CompanionView view) {
++        this.view = view;
++    }
++
++    @Override
++    void onSnapshot(Snapshot old, Snapshot fresh) {
++        if (member < 0 || member >= fresh.members.size()) {
++            member = Math.max(0, Math.min(fresh.active, fresh.members.size() - 1));
++            clearSelection();
++        }
++    }
++
++    private void clearSelection() {
++        selectedWorn = false;
++        selectedX = -1;
++        selectedY = -1;
++        selectedSlot = "";
++    }
++
++    private Snapshot.Member currentMember() {
++        Snapshot s = view.snapshot;
++        return s != null && member >= 0 && member < s.members.size() ? s.members.get(member) : null;
++    }
++
++    private Snapshot.Item selectedItem() {
++        Snapshot.Member m = currentMember();
++        if (m == null) {
++            return null;
++        }
++        if (selectedWorn) {
++            for (Snapshot.Item item : m.equip) {
++                if (item.slot.equals(selectedSlot)) {
++                    return item;
++                }
++            }
++            return null;
++        }
++        for (Snapshot.Item item : m.items) {
++            if (item.x == selectedX && item.y == selectedY) {
++                return item;
++            }
++        }
++        return null;
++    }
++
++    @Override
++    void draw(Canvas canvas, RectF area) {
++        Snapshot s = view.snapshot;
++        float dp = view.dp;
++        float m = 12 * dp;
++        float cardsH = Math.max(120 * dp, area.height() * 0.19f);
++        float infoH = Math.max(110 * dp, area.height() * 0.17f);
++
++        drawCards(canvas, s, new RectF(area.left + m, area.top + m, area.right - m, area.top + m + cardsH));
++
++        Snapshot.Member current = currentMember();
++        if (current == null) {
++            return;
++        }
++
++        float midTop = area.top + m + cardsH + m;
++        float midBottom = area.bottom - infoH - m;
++        float wornW = Math.max(220 * dp, area.width() * 0.29f);
++        cell = Math.min((area.width() - wornW - m * 3) / GRID_COLUMNS, (midBottom - midTop) / GRID_ROWS);
++        gridRect = new RectF(area.left + m, midTop, area.left + m + cell * GRID_COLUMNS, midTop + cell * GRID_ROWS);
++        wornPanel = new RectF(gridRect.right + m, midTop, area.right - m, midBottom);
++
++        drawGrid(canvas, current);
++        drawWorn(canvas, current);
++        drawInfo(canvas, current, new RectF(area.left + m, area.bottom - infoH, area.right - m, area.bottom - m));
++
++        if (dragging && pressedItem != null) {
++            Bitmap icon = view.images.get(pressedItem.icon);
++            float w = pressedWorn ? cell * 2 : pressedItem.w * cell;
++            float h = pressedWorn ? cell * 2 : pressedItem.h * cell;
++            RectF r = new RectF(dragX - grabX, dragY - grabY, dragX - grabX + w, dragY - grabY + h);
++            view.drawFit(canvas, icon, r, 220);
++        }
++    }
++
++    private void drawCards(Canvas canvas, Snapshot s, RectF row) {
++        float dp = view.dp;
++        cardRects.clear();
++        int count = Math.max(1, s.members.size());
++        float gap = 8 * dp;
++        float cardW = (row.width() - gap * (count - 1)) / count;
++        for (int i = 0; i < s.members.size(); i++) {
++            Snapshot.Member mem = s.members.get(i);
++            RectF card = new RectF(row.left + i * (cardW + gap), row.top, row.left + i * (cardW + gap) + cardW,
++                row.bottom);
++            cardRects.add(card);
++            boolean dropTarget = dragging && !pressedWorn && i != member && card.contains(dragX, dragY);
++            view.fill.setColor(i == member ? CompanionView.PANEL_LIGHT : CompanionView.PANEL);
++            canvas.drawRoundRect(card, 10 * dp, 10 * dp, view.fill);
++            view.stroke.setStrokeWidth((i == member || dropTarget ? 2.5f : 1f) * dp);
++            view.stroke.setColor(dropTarget ? CompanionView.GOOD : i == member ? CompanionView.GOLD : CompanionView.LINE);
++            canvas.drawRoundRect(card, 10 * dp, 10 * dp, view.stroke);
++
++            float pad = 8 * dp;
++            float barsH = 30 * dp;
++            float nameH = 24 * dp;
++            RectF face = new RectF(card.left + pad, card.top + pad, card.right - pad, card.bottom - pad - barsH - nameH);
++            view.drawFit(canvas, view.images.get(mem.face), face, mem.canAct ? 255 : 110);
++            view.drawCentered(canvas, mem.name, card.centerX(), face.bottom + nameH / 2 + 2 * dp, 15 * dp,
++                mem.canAct ? CompanionView.TEXT : CompanionView.DIM, true);
++            float barTop = card.bottom - pad - barsH + 4 * dp;
++            drawBar(canvas, new RectF(card.left + pad, barTop, card.right - pad, barTop + 10 * dp), mem.hp, mem.hpMax,
++                CompanionView.HEALTH);
++            if (mem.spMax > 0) {
++                drawBar(canvas, new RectF(card.left + pad, barTop + 14 * dp, card.right - pad, barTop + 24 * dp),
++                    mem.sp, mem.spMax, CompanionView.MANA);
++            }
++        }
++    }
++
++    private void drawBar(Canvas canvas, RectF r, int value, int max, int color) {
++        float dp = view.dp;
++        view.fill.setColor(0xff0d0a07);
++        canvas.drawRoundRect(r, 4 * dp, 4 * dp, view.fill);
++        if (max > 0 && value > 0) {
++            float f = Math.min(1f, (float) value / max);
++            view.fill.setColor(color);
++            canvas.drawRoundRect(new RectF(r.left, r.top, r.left + r.width() * f, r.bottom), 4 * dp, 4 * dp, view.fill);
++        }
++    }
++
++    private void drawGrid(Canvas canvas, Snapshot.Member mem) {
++        float dp = view.dp;
++        view.fill.setColor(0xff0f0c08);
++        canvas.drawRect(gridRect, view.fill);
++        view.stroke.setColor(0xff2a2218);
++        view.stroke.setStrokeWidth(1);
++        for (int c = 0; c <= GRID_COLUMNS; c++) {
++            canvas.drawLine(gridRect.left + c * cell, gridRect.top, gridRect.left + c * cell, gridRect.bottom,
++                view.stroke);
++        }
++        for (int r = 0; r <= GRID_ROWS; r++) {
++            canvas.drawLine(gridRect.left, gridRect.top + r * cell, gridRect.right, gridRect.top + r * cell,
++                view.stroke);
++        }
++
++        Snapshot.Item selected = selectedWorn ? null : selectedItem();
++        for (Snapshot.Item item : mem.items) {
++            RectF r = itemRect(item);
++            boolean isDragged = dragging && !pressedWorn && item == pressedItem;
++            if (item == selected) {
++                view.fill.setColor(0x553f6f2e);
++                canvas.drawRect(r, view.fill);
++            } else if (item.broken) {
++                view.fill.setColor(0x44c24a3a);
++                canvas.drawRect(r, view.fill);
++            } else if (item.unidentified) {
++                view.fill.setColor(0x333f74c9);
++                canvas.drawRect(r, view.fill);
++            }
++            view.drawFit(canvas, view.images.get(item.icon), inset(r, 2 * dp), isDragged ? 70 : 255);
++            if (item.qty > 1) {
++                view.drawLeft(canvas, "×" + item.qty, r.left + 3 * dp, r.bottom - 9 * dp, 12 * dp,
++                    CompanionView.TEXT, true, 0);
++            }
++            if (item == selected) {
++                view.stroke.setColor(CompanionView.GOLD);
++                view.stroke.setStrokeWidth(2 * dp);
++                canvas.drawRect(r, view.stroke);
++            }
++        }
++
++        // Where a dragged item would land.
++        if (dragging && gridRect.contains(dragX, dragY)) {
++            int w = pressedWorn ? 1 : pressedItem.w;
++            int h = pressedWorn ? 1 : pressedItem.h;
++            int[] target = dropCell(w, h);
++            RectF r = new RectF(gridRect.left + target[0] * cell, gridRect.top + target[1] * cell,
++                gridRect.left + (target[0] + w) * cell, gridRect.top + (target[1] + h) * cell);
++            boolean ok = pressedWorn || overlapCount(mem, target[0], target[1], w, h) <= 1;
++            view.stroke.setColor(ok ? CompanionView.GOOD : CompanionView.BAD);
++            view.stroke.setStrokeWidth(3 * dp);
++            canvas.drawRect(r, view.stroke);
++        }
++    }
++
++    private RectF itemRect(Snapshot.Item item) {
++        return new RectF(gridRect.left + item.x * cell, gridRect.top + item.y * cell,
++            gridRect.left + (item.x + item.w) * cell, gridRect.top + (item.y + item.h) * cell);
++    }
++
++    private static RectF inset(RectF r, float by) {
++        return new RectF(r.left + by, r.top + by, r.right - by, r.bottom - by);
++    }
++
++    private int[] dropCell(int w, int h) {
++        float left = pressedWorn ? dragX - cell / 2 : dragX - grabX;
++        float top = pressedWorn ? dragY - cell / 2 : dragY - grabY;
++        int x = Math.round((left - gridRect.left) / cell);
++        int y = Math.round((top - gridRect.top) / cell);
++        x = Math.max(0, Math.min(GRID_COLUMNS - w, x));
++        y = Math.max(0, Math.min(GRID_ROWS - h, y));
++        return new int[] {x, y};
++    }
++
++    private int overlapCount(Snapshot.Member mem, int x, int y, int w, int h) {
++        int count = 0;
++        for (Snapshot.Item item : mem.items) {
++            if (item == pressedItem) {
++                continue;
++            }
++            if (x < item.x + item.w && item.x < x + w && y < item.y + item.h && item.y < y + h) {
++                count++;
++            }
++        }
++        return count;
++    }
++
++    private void drawWorn(Canvas canvas, Snapshot.Member mem) {
++        float dp = view.dp;
++        boolean dropTarget = dragging && !pressedWorn && wornPanel.contains(dragX, dragY);
++        view.fill.setColor(CompanionView.PANEL);
++        canvas.drawRoundRect(wornPanel, 10 * dp, 10 * dp, view.fill);
++        view.stroke.setColor(dropTarget ? CompanionView.GOOD : CompanionView.LINE);
++        view.stroke.setStrokeWidth((dropTarget ? 2.5f : 1f) * dp);
++        canvas.drawRoundRect(wornPanel, 10 * dp, 10 * dp, view.stroke);
++
++        float headH = 34 * dp;
++        view.drawLeft(canvas, dropTarget ? "Drop to put on" : "Worn", wornPanel.left + 12 * dp,
++            wornPanel.top + headH / 2 + 2 * dp, 17 * dp, dropTarget ? CompanionView.GOOD : CompanionView.GOLD, true, 0);
++
++        wornRects.clear();
++        wornItems.clear();
++        float top = wornPanel.top + headH;
++        int rows = Math.max(8, mem.equip.size());
++        float rowH = Math.min(56 * dp, (wornPanel.bottom - top - 6 * dp) / rows);
++        Snapshot.Item selected = selectedWorn ? selectedItem() : null;
++        for (int i = 0; i < mem.equip.size(); i++) {
++            Snapshot.Item item = mem.equip.get(i);
++            RectF row = new RectF(wornPanel.left + 6 * dp, top + i * rowH, wornPanel.right - 6 * dp,
++                top + (i + 1) * rowH);
++            wornRects.add(row);
++            wornItems.add(item);
++            if (item == selected) {
++                view.fill.setColor(0x553f6f2e);
++                canvas.drawRoundRect(row, 6 * dp, 6 * dp, view.fill);
++            }
++            RectF iconBox = new RectF(row.left + 4 * dp, row.top + 3 * dp, row.left + 4 * dp + rowH - 6 * dp,
++                row.bottom - 3 * dp);
++            boolean isDragged = dragging && pressedWorn && item == pressedItem;
++            view.drawFit(canvas, view.images.get(item.icon), iconBox, isDragged ? 70 : 255);
++            float textX = iconBox.right + 8 * dp;
++            float textW = row.right - textX - 4 * dp;
++            view.drawLeft(canvas, slotLabel(item.slot), textX, row.top + rowH * 0.3f, 12 * dp, CompanionView.DIM,
++                false, textW);
++            view.drawLeft(canvas, item.name, textX, row.top + rowH * 0.68f, 15 * dp,
++                item.broken ? CompanionView.BAD : CompanionView.TEXT, false, textW);
++        }
++        if (mem.equip.isEmpty()) {
++            view.drawCentered(canvas, "Nothing worn", wornPanel.centerX(), wornPanel.centerY(), 16 * dp,
++                CompanionView.DIM, false);
++        }
++    }
++
++    private static String slotLabel(String slot) {
++        switch (slot) {
++            case "MainHand":
++                return "Main hand";
++            case "OffHand":
++                return "Off hand";
++            default:
++                if (slot.startsWith("Ring")) {
++                    return "Ring";
++                }
++                return slot;
++        }
++    }
++
++    private void drawInfo(Canvas canvas, Snapshot.Member mem, RectF r) {
++        float dp = view.dp;
++        view.fill.setColor(CompanionView.PANEL);
++        canvas.drawRoundRect(r, 10 * dp, 10 * dp, view.fill);
++
++        float bw = 150 * dp;
++        float bh = 50 * dp;
++        float bx = r.right - 12 * dp - bw;
++        sortButton = new RectF(bx, r.bottom - 12 * dp - bh, bx + bw, r.bottom - 12 * dp);
++        equipButton = new RectF();
++        unequipButton = new RectF();
++        view.drawButton(canvas, sortButton, "Sort pack", true);
++
++        Snapshot.Item item = selectedItem();
++        float textW = bx - r.left - 36 * dp;
++        if (item == null) {
++            view.drawLeft(canvas, mem.name + " — " + mem.className, r.left + 16 * dp, r.top + 28 * dp, 18 * dp,
++                CompanionView.GOLD, true, textW);
++            view.drawLeft(canvas, "Tap an item to see it. Drag it to move it, onto a portrait to give it,",
++                r.left + 16 * dp, r.top + 60 * dp, 14 * dp, CompanionView.DIM, false, textW);
++            view.drawLeft(canvas, "or onto Worn to put it on. Drag a worn item onto the pack to take it off.",
++                r.left + 16 * dp, r.top + 82 * dp, 14 * dp, CompanionView.DIM, false, textW);
++            return;
++        }
++
++        view.drawLeft(canvas, item.name, r.left + 16 * dp, r.top + 28 * dp, 19 * dp,
++            item.broken ? CompanionView.BAD : CompanionView.GOLD, true, textW);
++        StringBuilder details = new StringBuilder();
++        if (selectedWorn) {
++            details.append("Worn: ").append(slotLabel(item.slot));
++        }
++        if (item.qty > 1) {
++            details.append(details.length() > 0 ? "   " : "").append("Quantity ").append(item.qty);
++        }
++        if (item.broken) {
++            details.append(details.length() > 0 ? "   " : "").append("Broken");
++        }
++        if (item.unidentified) {
++            details.append(details.length() > 0 ? "   " : "").append("Not identified");
++        }
++        if (details.length() > 0) {
++            view.drawLeft(canvas, details.toString(), r.left + 16 * dp, r.top + 60 * dp, 15 * dp, CompanionView.DIM,
++                false, textW);
++        }
++
++        RectF action = new RectF(bx - 12 * dp - bw, r.bottom - 12 * dp - bh, bx - 12 * dp, r.bottom - 12 * dp);
++        if (selectedWorn) {
++            unequipButton = action;
++            view.drawButton(canvas, unequipButton, "Take off", mem.canAct);
++        } else if (item.wear) {
++            equipButton = action;
++            view.drawButton(canvas, equipButton, "Put on", mem.canAct);
++        }
++    }
++
++    // --- Touch ---
++
++    private int cardAt(float x, float y) {
++        for (int i = 0; i < cardRects.size(); i++) {
++            if (cardRects.get(i).contains(x, y)) {
++                return i;
++            }
++        }
++        return -1;
++    }
++
++    private Snapshot.Item gridItemAt(Snapshot.Member mem, float x, float y) {
++        if (!gridRect.contains(x, y)) {
++            return null;
++        }
++        int cx = (int) ((x - gridRect.left) / cell);
++        int cy = (int) ((y - gridRect.top) / cell);
++        for (Snapshot.Item item : mem.items) {
++            if (cx >= item.x && cx < item.x + item.w && cy >= item.y && cy < item.y + item.h) {
++                return item;
++            }
++        }
++        return null;
++    }
++
++    private Snapshot.Item wornItemAt(float x, float y) {
++        for (int i = 0; i < wornRects.size(); i++) {
++            if (wornRects.get(i).contains(x, y)) {
++                return wornItems.get(i);
++            }
++        }
++        return null;
++    }
++
++    @Override
++    void onTouch(MotionEvent event, RectF area) {
++        Snapshot.Member mem = currentMember();
++        float x = event.getX();
++        float y = event.getY();
++        switch (event.getActionMasked()) {
++            case MotionEvent.ACTION_DOWN:
++                downX = x;
++                downY = y;
++                dragging = false;
++                pressedItem = null;
++                if (mem == null) {
++                    return;
++                }
++                pressedItem = gridItemAt(mem, x, y);
++                pressedWorn = false;
++                if (pressedItem != null) {
++                    RectF r = itemRect(pressedItem);
++                    grabX = x - r.left;
++                    grabY = y - r.top;
++                } else {
++                    pressedItem = wornItemAt(x, y);
++                    pressedWorn = pressedItem != null;
++                    grabX = cell;
++                    grabY = cell;
++                }
++                dragX = x;
++                dragY = y;
++                break;
++            case MotionEvent.ACTION_MOVE:
++                dragX = x;
++                dragY = y;
++                if (!dragging && pressedItem != null && Math.hypot(x - downX, y - downY) > 12 * view.dp) {
++                    dragging = true;
++                }
++                break;
++            case MotionEvent.ACTION_UP:
++                dragX = x;
++                dragY = y;
++                if (dragging) {
++                    drop(mem);
++                } else {
++                    tap(mem, x, y);
++                }
++                dragging = false;
++                pressedItem = null;
++                break;
++            case MotionEvent.ACTION_CANCEL:
++                dragging = false;
++                pressedItem = null;
++                break;
++            default:
++                break;
++        }
++    }
++
++    private void tap(Snapshot.Member mem, float x, float y) {
++        int card = cardAt(x, y);
++        if (card >= 0) {
++            if (card != member) {
++                member = card;
++                clearSelection();
++            }
++            return;
++        }
++        if (mem == null) {
++            return;
++        }
++        if (sortButton.contains(x, y)) {
++            view.sendCommand("sort " + member);
++            clearSelection();
++            return;
++        }
++        Snapshot.Item selected = selectedItem();
++        if (equipButton.contains(x, y) && selected != null && !selectedWorn) {
++            view.sendCommand("equip " + member + " " + selected.x + " " + selected.y + " " + member);
++            clearSelection();
++            return;
++        }
++        if (unequipButton.contains(x, y) && selected != null && selectedWorn) {
++            view.sendCommand("unequip " + member + " " + selected.slot);
++            clearSelection();
++            return;
++        }
++        if (pressedItem != null) {
++            boolean same = pressedWorn ? selectedWorn && pressedItem.slot.equals(selectedSlot)
++                : !selectedWorn && pressedItem.x == selectedX && pressedItem.y == selectedY;
++            if (same) {
++                clearSelection();
++            } else {
++                selectedWorn = pressedWorn;
++                selectedX = pressedItem.x;
++                selectedY = pressedItem.y;
++                selectedSlot = pressedItem.slot;
++            }
++            return;
++        }
++        if (gridRect.contains(x, y) || wornPanel.contains(x, y)) {
++            clearSelection();
++        }
++    }
++
++    private void drop(Snapshot.Member mem) {
++        if (mem == null || pressedItem == null) {
++            return;
++        }
++        int card = cardAt(dragX, dragY);
++        if (pressedWorn) {
++            if (gridRect.contains(dragX, dragY)) {
++                view.sendCommand("unequip " + member + " " + pressedItem.slot);
++                clearSelection();
++            } else if (card >= 0 && card != member) {
++                view.showToast("Take it off first, then give it");
++            }
++            return;
++        }
++        if (card >= 0) {
++            if (card != member) {
++                view.sendCommand("give " + member + " " + pressedItem.x + " " + pressedItem.y + " " + card);
++                clearSelection();
++            }
++            return;
++        }
++        if (wornPanel.contains(dragX, dragY)) {
++            view.sendCommand("equip " + member + " " + pressedItem.x + " " + pressedItem.y + " " + member);
++            clearSelection();
++            return;
++        }
++        if (gridRect.contains(dragX, dragY)) {
++            int[] target = dropCell(pressedItem.w, pressedItem.h);
++            if (target[0] != pressedItem.x || target[1] != pressedItem.y) {
++                view.sendCommand("move " + member + " " + pressedItem.x + " " + pressedItem.y + " " + member + " "
++                    + target[0] + " " + target[1]);
++                clearSelection();
++            }
++        }
++    }
++}
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/Snapshot.java b/android/app/src/main/java/org/openyamm/android/companion/Snapshot.java
+new file mode 100644
+index 000000000..dd4b8ca2e
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/Snapshot.java
+@@ -0,0 +1,174 @@
++package org.openyamm.android.companion;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** One snapshot of the game for the companion, parsed from CompanionBridge's JSON. */
++final class Snapshot {
++    static final class Item {
++        int x;
++        int y;
++        int w = 1;
++        int h = 1;
++        int qty = 1;
++        String name = "";
++        String icon = "";
++        String slot = "";
++        boolean broken;
++        boolean unidentified;
++        boolean wear;
++    }
++
++    static final class Member {
++        String name = "";
++        String className = "";
++        String face = "";
++        int hp;
++        int hpMax;
++        int sp;
++        int spMax;
++        boolean canAct = true;
++        final List<Item> items = new ArrayList<>();
++        final List<Item> equip = new ArrayList<>();
++        final List<String> awards = new ArrayList<>();
++    }
++
++    static final class Note {
++        String category = "";
++        String text = "";
++    }
++
++    String mapName = "";
++    String mapKind = "none";
++    String mapImage = "";
++    float partyU = 0.5f;
++    float partyV = 0.5f;
++    float yaw;
++    float[] lines = new float[0];
++    int[] lineColors = new int[0];
++    final List<String> quests = new ArrayList<>();
++    final List<Note> notes = new ArrayList<>();
++    final List<Member> members = new ArrayList<>();
++    int active;
++    String status = "";
++    int statusSeq;
++
++    static Snapshot parse(String json) throws JSONException {
++        JSONObject root = new JSONObject(json);
++        Snapshot s = new Snapshot();
++
++        JSONObject map = root.optJSONObject("map");
++        if (map != null) {
++            s.mapName = map.optString("name", "");
++            s.mapKind = map.optString("kind", "none");
++            s.mapImage = map.optString("image", "");
++            s.partyU = (float) map.optDouble("partyU", 0.5);
++            s.partyV = (float) map.optDouble("partyV", 0.5);
++            s.yaw = (float) map.optDouble("yaw", 0.0);
++            JSONArray lines = map.optJSONArray("lines");
++            if (lines != null) {
++                s.lines = new float[lines.length() * 4];
++                s.lineColors = new int[lines.length()];
++                for (int i = 0; i < lines.length(); i++) {
++                    JSONArray line = lines.getJSONArray(i);
++                    for (int k = 0; k < 4; k++) {
++                        s.lines[i * 4 + k] = (float) line.optDouble(k, 0.0);
++                    }
++                    s.lineColors[i] = 0xff000000 | line.optInt(4, 0xffffff);
++                }
++            }
++        }
++
++        JSONArray quests = root.optJSONArray("quests");
++        if (quests != null) {
++            for (int i = 0; i < quests.length(); i++) {
++                s.quests.add(clean(quests.optString(i, "")));
++            }
++        }
++
++        JSONArray notes = root.optJSONArray("notes");
++        if (notes != null) {
++            for (int i = 0; i < notes.length(); i++) {
++                JSONObject n = notes.getJSONObject(i);
++                Note note = new Note();
++                note.category = n.optString("cat", "Misc");
++                note.text = clean(n.optString("text", ""));
++                s.notes.add(note);
++            }
++        }
++
++        s.active = root.optInt("active", 0);
++        JSONArray members = root.optJSONArray("members");
++        if (members != null) {
++            for (int i = 0; i < members.length(); i++) {
++                JSONObject m = members.getJSONObject(i);
++                Member member = new Member();
++                member.name = m.optString("name", "");
++                member.className = m.optString("class", "");
++                member.face = m.optString("face", "");
++                member.hp = m.optInt("hp", 0);
++                member.hpMax = m.optInt("hpMax", 0);
++                member.sp = m.optInt("sp", 0);
++                member.spMax = m.optInt("spMax", 0);
++                member.canAct = m.optBoolean("canAct", true);
++                readItems(m.optJSONArray("items"), member.items);
++                readItems(m.optJSONArray("equip"), member.equip);
++                JSONArray awards = m.optJSONArray("awards");
++                if (awards != null) {
++                    for (int k = 0; k < awards.length(); k++) {
++                        member.awards.add(clean(awards.optString(k, "")));
++                    }
++                }
++                s.members.add(member);
++            }
++        }
++
++        s.status = root.optString("status", "");
++        s.statusSeq = root.optInt("statusSeq", 0);
++        return s;
++    }
++
++    private static void readItems(JSONArray array, List<Item> out) throws JSONException {
++        if (array == null) {
++            return;
++        }
++        for (int i = 0; i < array.length(); i++) {
++            JSONObject o = array.getJSONObject(i);
++            Item item = new Item();
++            item.x = o.optInt("x", 0);
++            item.y = o.optInt("y", 0);
++            item.w = Math.max(1, o.optInt("w", 1));
++            item.h = Math.max(1, o.optInt("h", 1));
++            item.qty = o.optInt("qty", 1);
++            item.name = clean(o.optString("name", ""));
++            item.icon = o.optString("icon", "");
++            item.slot = o.optString("slot", "");
++            item.broken = o.optBoolean("broken", false);
++            item.unidentified = o.optBoolean("unidentified", false);
++            item.wear = o.optBoolean("wear", false);
++            out.add(item);
++        }
++    }
++
++    /** Drops the game's inline text markup (colour codes such as \f12345 and {tags}) for plain display. */
++    static String clean(String text) {
++        StringBuilder out = new StringBuilder(text.length());
++        for (int i = 0; i < text.length(); i++) {
++            char c = text.charAt(i);
++            if (c == '\f') {
++                int j = i + 1;
++                while (j < text.length() && j < i + 6 && Character.isDigit(text.charAt(j))) {
++                    j++;
++                }
++                i = j - 1;
++                continue;
++            }
++            out.append(c);
++        }
++        return out.toString().trim();
++    }
++}
+diff --git a/android/app/src/main/res/values/strings.xml b/android/app/src/main/res/values/strings.xml
+index 38ff5578e..5d095cde6 100644
+--- a/android/app/src/main/res/values/strings.xml
++++ b/android/app/src/main/res/values/strings.xml
+@@ -1,4 +1,4 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">OpenYAMM</string>
++    <string name="app_name">OpenYAMM DualS</string>
+ </resources>
+diff --git a/game/CMakeLists.txt b/game/CMakeLists.txt
+index 28787c37a..edce6a17b 100644
+--- a/game/CMakeLists.txt
++++ b/game/CMakeLists.txt
+@@ -379,6 +379,7 @@ add_library(openyamm_game STATIC
+     ui/GameplayBattleOrders.cpp
+     ui/GameplayCraftingBenchRenderer.cpp
+     ui/GameplayCraftingBenchView.cpp
++    companion/CompanionBridge.cpp
+     ui/GameplayJournalAuras.cpp
+     ui/GameplayJournalProgress.cpp
+     ui/GameplayJournalTrainers.cpp
+diff --git a/game/app/GameSession.cpp b/game/app/GameSession.cpp
+index 17791b353..9c9a3e6b4 100644
+--- a/game/app/GameSession.cpp
++++ b/game/app/GameSession.cpp
+@@ -1,4 +1,5 @@
+ #include "game/app/GameSession.h"
++#include "game/companion/CompanionBridge.h"
+ #include "game/StringUtils.h"
+ 
+ #include "game/debug/GameplayDebugTrace.h"
+@@ -2855,6 +2856,8 @@ void GameSession::renderGameplayUi(int width, int height)
+         return;
+     }
+ 
++    CompanionBridge::update(m_gameplayScreenRuntime);
++
+     // A cinematic hides the gameplay HUD: its bars, fade and subtitle only.
+     if (m_cinematicRuntime.takesOverView())
+     {
+diff --git a/game/companion/CompanionBridge.cpp b/game/companion/CompanionBridge.cpp
+new file mode 100644
+index 000000000..63c29108a
+--- /dev/null
++++ b/game/companion/CompanionBridge.cpp
+@@ -0,0 +1,1053 @@
++#include "game/companion/CompanionBridge.h"
++
++#include "engine/Localization.h"
++#include "game/gameplay/AwardRuntime.h"
++#include "game/gameplay/GameMechanics.h"
++#include "game/gameplay/GameplayScreenRuntime.h"
++#include "game/gameplay/JournalQuestRuntime.h"
++#include "game/party/Party.h"
++#include "game/tables/CharacterDollTable.h"
++#include "game/tables/ItemTable.h"
++#include "game/tables/JournalAutonoteTable.h"
++#include "game/ui/GameplayCraftingBenchView.h"
++#include "game/ui/GameplayJournalTrainers.h"
++#include "game/ui/GameplayMinimapTransform.h"
++#include "game/ui/GameplayOverlayTypes.h"
++#include "game/ui/GameplayUiRuntime.h"
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <mutex>
++#include <optional>
++#include <set>
++#include <sstream>
++#include <unordered_map>
++
++namespace OpenYAMM::Game
++{
++namespace
++{
++using Clock = std::chrono::steady_clock;
++
++constexpr int MaxMapImageSide = 1024;
++constexpr std::chrono::milliseconds SnapshotInterval(200);
++constexpr std::chrono::milliseconds MapRebuildInterval(1500);
++constexpr std::chrono::milliseconds LiveTimeout(1500);
++constexpr size_t MaxImageLoadsPerFrame = 12;
++
++struct CompanionImage
++{
++    int width = 0;
++    int height = 0;
++    std::vector<uint32_t> pixels;
++};
++
++// Everything the companion's thread and the game thread share. Only touched with m_mutex held.
++struct CompanionShared
++{
++    std::mutex mutex;
++    std::string snapshot;
++    uint64_t revision = 0;
++    Clock::time_point lastUpdate = {};
++    bool everUpdated = false;
++    std::unordered_map<std::string, CompanionImage> images;
++    std::set<std::string> missingImages;
++    std::deque<std::string> imageRequests;
++    std::deque<std::string> commands;
++};
++
++// Game-thread only.
++struct CompanionGameState
++{
++    Clock::time_point lastSnapshot = {};
++    Clock::time_point lastMapBuild = {};
++    uint64_t mapSignature = 0;
++    uint32_t mapVersion = 0;
++    std::string mapKey;
++    int mapWidth = 0;
++    int mapHeight = 0;
++    std::string status;
++    uint32_t statusSequence = 0;
++};
++
++CompanionShared &shared()
++{
++    static CompanionShared state;
++    return state;
++}
++
++CompanionGameState &gameState()
++{
++    static CompanionGameState state;
++    return state;
++}
++
++void appendJsonString(std::string &out, std::string_view text)
++{
++    out.push_back('"');
++
++    for (const char character : text)
++    {
++        switch (character)
++        {
++        case '"':
++            out += "\\\"";
++            break;
++        case '\\':
++            out += "\\\\";
++            break;
++        case '\n':
++            out += "\\n";
++            break;
++        case '\r':
++            break;
++        case '\t':
++            out += "\\t";
++            break;
++        default:
++            if (static_cast<unsigned char>(character) < 0x20)
++            {
++                char escaped[8] = {};
++                std::snprintf(escaped, sizeof(escaped), "\\u%04x", static_cast<unsigned>(character));
++                out += escaped;
++            }
++            else
++            {
++                out.push_back(character);
++            }
++            break;
++        }
++    }
++
++    out.push_back('"');
++}
++
++void appendJsonNumber(std::string &out, float value)
++{
++    char text[32] = {};
++    std::snprintf(text, sizeof(text), "%.5f", static_cast<double>(std::isfinite(value) ? value : 0.0f));
++    out += text;
++}
++
++uint64_t hashBytes(uint64_t hash, const void *pData, size_t size)
++{
++    const uint8_t *pBytes = static_cast<const uint8_t *>(pData);
++
++    for (size_t index = 0; index < size; ++index)
++    {
++        hash ^= pBytes[index];
++        hash *= 1099511628211ull;
++    }
++
++    return hash;
++}
++
++bool packedBit(const std::vector<uint8_t> &bytes, size_t index)
++{
++    const size_t byteIndex = index / 8;
++    return byteIndex < bytes.size() && (bytes[byteIndex] & (1u << (index % 8))) != 0;
++}
++
++// HUD texture pixels are B, G, R, A bytes.
++uint32_t argbFromBgra(const uint8_t *pPixel)
++{
++    return (uint32_t(pPixel[3]) << 24) | (uint32_t(pPixel[2]) << 16) | (uint32_t(pPixel[1]) << 8) | pPixel[0];
++}
++
++void storeImage(const std::string &key, CompanionImage image)
++{
++    CompanionShared &state = shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    state.missingImages.erase(key);
++    state.images[key] = std::move(image);
++}
++
++void storeMissingImage(const std::string &key)
++{
++    CompanionShared &state = shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    state.missingImages.insert(key);
++}
++
++std::optional<CompanionImage> loadHudImage(GameplayScreenRuntime &context, const std::string &textureName, bool itemIcon)
++{
++    GameplayUiRuntime &uiRuntime = context.gameplayUiRuntime();
++
++    if (itemIcon ? !uiRuntime.ensureItemIconTextureLoaded(textureName) : !uiRuntime.ensureHudTextureLoaded(textureName))
++    {
++        return std::nullopt;
++    }
++
++    int width = 0;
++    int height = 0;
++    const std::vector<uint8_t> *pPixels = uiRuntime.hudTexturePixels(textureName, width, height);
++
++    if (pPixels == nullptr || width <= 0 || height <= 0
++        || pPixels->size() < static_cast<size_t>(width) * static_cast<size_t>(height) * 4)
++    {
++        return std::nullopt;
++    }
++
++    CompanionImage image;
++    image.width = width;
++    image.height = height;
++    image.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
++
++    for (size_t index = 0; index < image.pixels.size(); ++index)
++    {
++        image.pixels[index] = argbFromBgra(pPixels->data() + index * 4);
++    }
++
++    return image;
++}
++
++void serveImageRequests(GameplayScreenRuntime &context)
++{
++    std::vector<std::string> requests;
++    {
++        CompanionShared &state = shared();
++        std::lock_guard<std::mutex> lock(state.mutex);
++
++        while (!state.imageRequests.empty() && requests.size() < MaxImageLoadsPerFrame)
++        {
++            requests.push_back(std::move(state.imageRequests.front()));
++            state.imageRequests.pop_front();
++        }
++    }
++
++    for (const std::string &key : requests)
++    {
++        std::optional<CompanionImage> image;
++
++        if (key.starts_with("icon:"))
++        {
++            image = loadHudImage(context, key.substr(5), true);
++        }
++        else if (key.starts_with("face:"))
++        {
++            image = loadHudImage(context, key.substr(5), false);
++        }
++
++        if (image)
++        {
++            storeImage(key, std::move(*image));
++        }
++        else if (!key.starts_with("map#"))
++        {
++            storeMissingImage(key);
++        }
++    }
++}
++
++// The whole journal map image with the party's exploration applied (black where unexplored, a black checker where
++// partly explored), as the journal shows it, scaled down to at most MaxMapImageSide.
++void rebuildMapImage(GameplayScreenRuntime &context, const GameplayMinimapState &minimapState)
++{
++    CompanionGameState &game = gameState();
++    GameplayUiRuntime &uiRuntime = context.gameplayUiRuntime();
++
++    if (!uiRuntime.ensureHudTextureLoaded(minimapState.textureName))
++    {
++        return;
++    }
++
++    int sourceWidth = 0;
++    int sourceHeight = 0;
++    const std::vector<uint8_t> *pSource = uiRuntime.hudTexturePixels(minimapState.textureName, sourceWidth, sourceHeight);
++
++    if (pSource == nullptr || sourceWidth <= 0 || sourceHeight <= 0
++        || pSource->size() < static_cast<size_t>(sourceWidth) * static_cast<size_t>(sourceHeight) * 4)
++    {
++        return;
++    }
++
++    const std::vector<uint8_t> *pFully = context.journalMapFullyRevealedCells();
++    const std::vector<uint8_t> *pPartly = context.journalMapPartiallyRevealedCells();
++    uint64_t signature = 1469598103934665603ull;
++    signature = hashBytes(signature, minimapState.textureName.data(), minimapState.textureName.size());
++    signature = hashBytes(signature, &minimapState.revealEntireMap, sizeof(minimapState.revealEntireMap));
++
++    if (pFully != nullptr)
++    {
++        signature = hashBytes(signature, pFully->data(), pFully->size());
++    }
++
++    if (pPartly != nullptr)
++    {
++        signature = hashBytes(signature, pPartly->data(), pPartly->size());
++    }
++
++    if (signature == game.mapSignature && !game.mapKey.empty())
++    {
++        return;
++    }
++
++    const int longest = std::max(sourceWidth, sourceHeight);
++    const float scale = longest > MaxMapImageSide ? float(MaxMapImageSide) / float(longest) : 1.0f;
++    const int width = std::max(1, int(std::lround(float(sourceWidth) * scale)));
++    const int height = std::max(1, int(std::lround(float(sourceHeight) * scale)));
++    CompanionImage image;
++    image.width = width;
++    image.height = height;
++    image.pixels.assign(static_cast<size_t>(width) * static_cast<size_t>(height), 0xff000000u);
++    const int revealSide = std::max(1, minimapState.revealSide);
++
++    for (int y = 0; y < height; ++y)
++    {
++        const float sourceYFloat = (float(y) + 0.5f) / float(height) * float(sourceHeight);
++        const int sourceY = std::clamp(int(sourceYFloat), 0, sourceHeight - 1);
++
++        for (int x = 0; x < width; ++x)
++        {
++            const float sourceXFloat = (float(x) + 0.5f) / float(width) * float(sourceWidth);
++            const int sourceX = std::clamp(int(sourceXFloat), 0, sourceWidth - 1);
++            bool fully = minimapState.revealEntireMap || pFully == nullptr || pPartly == nullptr;
++            bool partly = false;
++
++            if (!fully)
++            {
++                const GameplayMinimapPoint revealUv = gameplayMinimapUvToOutdoorRevealUv(
++                    minimapState, sourceXFloat / float(sourceWidth), sourceYFloat / float(sourceHeight));
++                const int cellX = int(std::floor(revealUv.x * float(revealSide)));
++                const int cellY = int(std::floor(revealUv.y * float(revealSide)));
++
++                if (cellX >= 0 && cellX < revealSide && cellY >= 0 && cellY < revealSide)
++                {
++                    const size_t revealIndex = static_cast<size_t>(cellY) * static_cast<size_t>(revealSide)
++                        + static_cast<size_t>(cellX);
++                    fully = packedBit(*pFully, revealIndex);
++                    partly = packedBit(*pPartly, revealIndex);
++                }
++            }
++
++            if (!fully && (!partly || ((x + y) % 2) == 0))
++            {
++                continue;
++            }
++
++            const size_t sourceOffset =
++                (static_cast<size_t>(sourceY) * static_cast<size_t>(sourceWidth) + static_cast<size_t>(sourceX)) * 4;
++            image.pixels[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] =
++                0xff000000u | (argbFromBgra(pSource->data() + sourceOffset) & 0x00ffffffu);
++        }
++    }
++
++    game.mapSignature = signature;
++    ++game.mapVersion;
++    const std::string oldKey = game.mapKey;
++    game.mapKey = "map#" + std::to_string(game.mapVersion);
++    game.mapWidth = width;
++    game.mapHeight = height;
++    storeImage(game.mapKey, std::move(image));
++
++    if (!oldKey.empty())
++    {
++        CompanionShared &state = shared();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        state.images.erase(oldKey);
++    }
++}
++
++const CharacterDollTypeEntry *dollTypeFor(const GameplayScreenRuntime &context, const Character &character)
++{
++    const CharacterDollTable *pDollTable = context.characterDollTable();
++
++    if (pDollTable == nullptr)
++    {
++        return nullptr;
++    }
++
++    const CharacterDollEntry *pEntry =
++        character.characterDataId != 0 ? pDollTable->getCharacter(character.characterDataId) : nullptr;
++
++    // Portraits are named PC<id>-<frame>: the character data id is the number after "PC".
++    if (pEntry == nullptr && character.portraitTextureName.size() > 2
++        && std::tolower(static_cast<unsigned char>(character.portraitTextureName[0])) == 'p'
++        && std::tolower(static_cast<unsigned char>(character.portraitTextureName[1])) == 'c')
++    {
++        const uint32_t id = uint32_t(std::strtoul(character.portraitTextureName.c_str() + 2, nullptr, 10));
++        pEntry = id != 0 ? pDollTable->getCharacter(id) : nullptr;
++    }
++
++    return pEntry != nullptr ? pDollTable->getDollType(pEntry->dollTypeId) : nullptr;
++}
++
++const char *slotName(EquipmentSlot slot)
++{
++    switch (slot)
++    {
++    case EquipmentSlot::OffHand: return "OffHand";
++    case EquipmentSlot::MainHand: return "MainHand";
++    case EquipmentSlot::Bow: return "Bow";
++    case EquipmentSlot::Armor: return "Armor";
++    case EquipmentSlot::Helm: return "Helm";
++    case EquipmentSlot::Belt: return "Belt";
++    case EquipmentSlot::Cloak: return "Cloak";
++    case EquipmentSlot::Gauntlets: return "Gauntlets";
++    case EquipmentSlot::Boots: return "Boots";
++    case EquipmentSlot::Amulet: return "Amulet";
++    case EquipmentSlot::Ring1: return "Ring1";
++    case EquipmentSlot::Ring2: return "Ring2";
++    case EquipmentSlot::Ring3: return "Ring3";
++    case EquipmentSlot::Ring4: return "Ring4";
++    case EquipmentSlot::Ring5: return "Ring5";
++    case EquipmentSlot::Ring6: return "Ring6";
++    }
++
++    return "";
++}
++
++constexpr std::array<EquipmentSlot, 16> AllSlots = {
++    EquipmentSlot::MainHand, EquipmentSlot::OffHand, EquipmentSlot::Bow, EquipmentSlot::Armor,
++    EquipmentSlot::Helm, EquipmentSlot::Belt, EquipmentSlot::Cloak, EquipmentSlot::Gauntlets,
++    EquipmentSlot::Boots, EquipmentSlot::Amulet, EquipmentSlot::Ring1, EquipmentSlot::Ring2,
++    EquipmentSlot::Ring3, EquipmentSlot::Ring4, EquipmentSlot::Ring5, EquipmentSlot::Ring6};
++
++void appendItemFields(std::string &out, const GameplayScreenRuntime &context, const InventoryItem &item)
++{
++    const ItemTable *pItemTable = context.itemTable();
++    const ItemDefinition *pDefinition = pItemTable != nullptr ? pItemTable->get(item.objectDescriptionId) : nullptr;
++    out += "\"name\":";
++    appendJsonString(out, GameplayCraftingBenchView::itemDisplayName(context, item));
++    out += ",\"icon\":";
++    appendJsonString(out, pDefinition != nullptr && !pDefinition->iconName.empty() ? "icon:" + pDefinition->iconName
++                                                                                    : std::string());
++    out += ",\"w\":" + std::to_string(item.width) + ",\"h\":" + std::to_string(item.height);
++    out += ",\"qty\":" + std::to_string(item.quantity);
++    out += item.broken ? ",\"broken\":true" : "";
++    out += !item.identified ? ",\"unidentified\":true" : "";
++}
++
++void appendMap(std::string &out, GameplayScreenRuntime &context, Clock::time_point now)
++{
++    CompanionGameState &game = gameState();
++    IGameplayWorldRuntime *pWorldRuntime = context.worldRuntime();
++    GameplayMinimapState minimapState = {};
++    const bool hasState = context.tryGetGameplayMinimapState(minimapState);
++    out += "\"map\":{\"name\":";
++    appendJsonString(out, pWorldRuntime != nullptr ? Engine::localize(pWorldRuntime->mapName()) : std::string());
++
++    if (!hasState)
++    {
++        out += ",\"kind\":\"none\"}";
++        return;
++    }
++
++    if (!minimapState.vectorBackground && !minimapState.textureName.empty())
++    {
++        if (game.mapKey.empty() || now - game.lastMapBuild >= MapRebuildInterval)
++        {
++            game.lastMapBuild = now;
++            rebuildMapImage(context, minimapState);
++        }
++    }
++
++    const bool imageMap = !minimapState.vectorBackground && !game.mapKey.empty();
++    out += imageMap ? ",\"kind\":\"image\",\"image\":" : ",\"kind\":\"vector\",\"image\":";
++    appendJsonString(out, imageMap ? game.mapKey : std::string());
++    out += ",\"partyU\":";
++    appendJsonNumber(out, minimapState.partyU);
++    out += ",\"partyV\":";
++    appendJsonNumber(out, minimapState.partyV);
++    out += ",\"yaw\":";
++    appendJsonNumber(out, gameplayMinimapDisplayYaw(minimapState, context.gameplayCameraYawRadians()));
++
++    if (!imageMap)
++    {
++        std::vector<GameplayMinimapLineState> lines;
++        context.collectGameplayMinimapLines(lines);
++        out += ",\"lines\":[";
++
++        for (size_t index = 0; index < lines.size(); ++index)
++        {
++            const GameplayMinimapLineState &line = lines[index];
++            out += index == 0 ? "[" : ",[";
++            appendJsonNumber(out, line.u0);
++            out += ",";
++            appendJsonNumber(out, line.v0);
++            out += ",";
++            appendJsonNumber(out, line.u1);
++            out += ",";
++            appendJsonNumber(out, line.v1);
++            // ABGR to RGB.
++            const uint32_t rgb = ((line.colorAbgr & 0xffu) << 16) | (line.colorAbgr & 0xff00u)
++                | ((line.colorAbgr >> 16) & 0xffu);
++            out += "," + std::to_string(rgb) + "]";
++        }
++
++        out += "]";
++    }
++
++    out += "}";
++}
++
++void appendJournal(std::string &out, GameplayScreenRuntime &context, const Party &party)
++{
++    // The journal's own owner choice for its default tab: the continent the party is on.
++    GameplayUiController::JournalScreenState questPage = context.journalScreenStateReadOnly();
++    questPage.view = GameplayUiController::JournalView::Quests;
++    questPage.questContinent = 0;
++    GameplayUiController::JournalScreenState notesPage = questPage;
++    notesPage.view = GameplayUiController::JournalView::Notes;
++    notesPage.notesCategory = GameplayUiController::JournalNotesCategory::Misc;
++    notesPage.notesContinent = 0;
++    const std::string owner = journalOwner(context, questPage);
++    const std::string notesOwner = journalOwner(context, notesPage);
++
++    out += ",\"quests\":[";
++    const JournalQuestTable *pQuestTable = context.journalQuestTable();
++
++    if (pQuestTable != nullptr)
++    {
++        const std::vector<std::string> quests = buildCurrentQuestTexts(*pQuestTable, party, owner);
++
++        for (size_t index = 0; index < quests.size(); ++index)
++        {
++            out += index == 0 ? "" : ",";
++            appendJsonString(out, Engine::localizeKnown(quests[index]));
++        }
++    }
++
++    out += "],\"notes\":[";
++    const JournalAutonoteTable *pNotesTable = context.journalAutonoteTable();
++    bool firstNote = true;
++
++    if (pNotesTable != nullptr)
++    {
++        for (const JournalAutonoteEntry &entry : pNotesTable->entries())
++        {
++            const std::string &entryOwner = entry.owner.empty() ? std::string("Shared") : entry.owner;
++
++            if (!party.campaign().hasAutonote(entry.id)
++                || (entryOwner != notesOwner && entryOwner != "Shared"))
++            {
++                continue;
++            }
++
++            static constexpr std::array<const char *, 6> CategoryNames = {
++                "Potion", "Fountain", "Obelisk", "Seer", "Misc", "Trainer"};
++            const size_t category = static_cast<size_t>(entry.category);
++            out += firstNote ? "{\"cat\":" : ",{\"cat\":";
++            firstNote = false;
++            appendJsonString(out, category < CategoryNames.size() ? CategoryNames[category] : "Misc");
++            out += ",\"text\":";
++            appendJsonString(out, Engine::localizeKnown(entry.text));
++            out += "}";
++        }
++    }
++
++    out += "]";
++}
++
++void appendMembers(std::string &out, GameplayScreenRuntime &context, const Party &party)
++{
++    out += ",\"active\":" + std::to_string(party.activeMemberIndex()) + ",\"members\":[";
++    const ItemTable *pItemTable = context.itemTable();
++    const AwardTable *pAwardTable = context.awardTable();
++
++    for (size_t memberIndex = 0; memberIndex < party.memberCount(); ++memberIndex)
++    {
++        const Character *pCharacter = party.member(memberIndex);
++
++        if (pCharacter == nullptr)
++        {
++            continue;
++        }
++
++        const Character &character = *pCharacter;
++        const CharacterDollTypeEntry *pDollType = dollTypeFor(context, character);
++        out += memberIndex == 0 ? "{\"name\":" : ",{\"name\":";
++        appendJsonString(out, character.name);
++        out += ",\"class\":";
++        appendJsonString(out, Engine::localize(character.className));
++        out += ",\"face\":";
++        appendJsonString(out, character.portraitTextureName.empty() ? std::string()
++                                                                    : "face:" + character.portraitTextureName);
++        out += ",\"hp\":" + std::to_string(character.health) + ",\"hpMax\":" + std::to_string(character.maxHealth);
++        out += ",\"sp\":" + std::to_string(character.spellPoints)
++            + ",\"spMax\":" + std::to_string(character.maxSpellPoints);
++        out += GameMechanics::canAct(character) ? ",\"canAct\":true" : ",\"canAct\":false";
++        out += ",\"items\":[";
++
++        for (size_t itemIndex = 0; itemIndex < character.inventory.size(); ++itemIndex)
++        {
++            const InventoryItem &item = character.inventory[itemIndex];
++            out += itemIndex == 0 ? "{" : ",{";
++            out += "\"x\":" + std::to_string(item.gridX) + ",\"y\":" + std::to_string(item.gridY) + ",";
++            appendItemFields(out, context, item);
++            const ItemDefinition *pDefinition = pItemTable != nullptr ? pItemTable->get(item.objectDescriptionId)
++                                                                      : nullptr;
++            const bool wearable = pDefinition != nullptr
++                && GameMechanics::resolveCharacterEquipPlan(
++                    character, *pDefinition, pItemTable, pDollType, std::nullopt, false).has_value();
++            out += wearable ? ",\"wear\":true}" : "}";
++        }
++
++        out += "],\"equip\":[";
++        bool firstSlot = true;
++
++        for (const EquipmentSlot slot : AllSlots)
++        {
++            const std::optional<InventoryItem> item = party.equippedItem(memberIndex, slot);
++
++            if (!item || item->objectDescriptionId == 0)
++            {
++                continue;
++            }
++
++            out += firstSlot ? "{\"slot\":" : ",{\"slot\":";
++            firstSlot = false;
++            appendJsonString(out, slotName(slot));
++            out += ",";
++            appendItemFields(out, context, *item);
++            out += "}";
++        }
++
++        out += "],\"awards\":[";
++
++        if (pAwardTable != nullptr)
++        {
++            const std::vector<VisibleAward> awards = buildVisibleAwards(
++                *pAwardTable, character, party,
++                [&context](uint32_t autonoteId)
++                {
++                    return context.isAutonoteUnlocked(autonoteId);
++                });
++
++            for (size_t index = 0; index < awards.size(); ++index)
++            {
++                out += index == 0 ? "" : ",";
++                appendJsonString(out, Engine::localizeKnown(awards[index].text));
++            }
++        }
++
++        out += "]}";
++    }
++
++    out += "]";
++}
++
++void setStatus(GameplayScreenRuntime &context, const std::string &text)
++{
++    CompanionGameState &game = gameState();
++    game.status = text;
++    ++game.statusSequence;
++
++    if (!text.empty())
++    {
++        context.setStatusBarEvent(text);
++    }
++}
++
++// Somewhere to keep an item that came loose and fits nowhere: the member's own pack, then the others', then the
++// party's waiting items (handed on when there is room), so nothing is ever lost.
++void stowLooseItem(Party &party, size_t preferredMember, const InventoryItem &item)
++{
++    if (party.tryAutoPlaceItemInMemberInventory(preferredMember, item))
++    {
++        return;
++    }
++
++    for (size_t memberIndex = 0; memberIndex < party.memberCount(); ++memberIndex)
++    {
++        if (memberIndex != preferredMember && party.tryAutoPlaceItemInMemberInventory(memberIndex, item))
++        {
++            return;
++        }
++    }
++
++    party.waitingGivenItems().push_back(item);
++}
++
++// Puts the item at the cell; when that pushes out another item, or the item does not fit there, the loose one is
++// stowed instead.
++void placeOrStow(Party &party, size_t member, const InventoryItem &item, uint8_t gridX, uint8_t gridY)
++{
++    std::optional<InventoryItem> pushedOut;
++
++    if (!party.tryPlaceItemInMemberInventoryCell(member, item, gridX, gridY, pushedOut))
++    {
++        stowLooseItem(party, member, item);
++        return;
++    }
++
++    if (pushedOut.has_value())
++    {
++        stowLooseItem(party, member, *pushedOut);
++    }
++}
++
++std::string packFullText()
++{
++    return Engine::tr("Pack is Full!");
++}
++
++void runMove(GameplayScreenRuntime &context, Party &party, size_t member, int x, int y, size_t toMember, int toX,
++    int toY)
++{
++    InventoryItem item = {};
++
++    if (!party.takeItemFromMemberInventoryCell(member, uint8_t(x), uint8_t(y), item))
++    {
++        return;
++    }
++
++    const uint8_t originX = item.gridX;
++    const uint8_t originY = item.gridY;
++    std::optional<InventoryItem> replaced;
++
++    if (party.tryPlaceItemInMemberInventoryCell(toMember, item, uint8_t(toX), uint8_t(toY), replaced))
++    {
++        if (replaced.has_value())
++        {
++            // Dropped on another item: the two trade places when that one fits where this one was.
++            placeOrStow(party, member, *replaced, originX, originY);
++        }
++
++        return;
++    }
++
++    placeOrStow(party, member, item, originX, originY);
++
++    setStatus(context, toMember == member ? Engine::tr("That doesn't fit there") : packFullText());
++}
++
++void runGive(GameplayScreenRuntime &context, Party &party, size_t member, int x, int y, size_t toMember)
++{
++    InventoryItem item = {};
++
++    if (!party.takeItemFromMemberInventoryCell(member, uint8_t(x), uint8_t(y), item))
++    {
++        return;
++    }
++
++    if (party.tryAutoPlaceItemInMemberInventory(toMember, item))
++    {
++        return;
++    }
++
++    placeOrStow(party, member, item, item.gridX, item.gridY);
++
++    setStatus(context, packFullText());
++}
++
++void runEquip(GameplayScreenRuntime &context, Party &party, size_t member, int x, int y, size_t toMember)
++{
++    const Character *pWearer = party.member(toMember);
++    const Character *pOwner = party.member(member);
++    const ItemTable *pItemTable = context.itemTable();
++
++    if (pWearer == nullptr || pOwner == nullptr || pItemTable == nullptr)
++    {
++        return;
++    }
++
++    if (!GameMechanics::canAct(*pWearer))
++    {
++        setStatus(context, Engine::tr("Can't do that"));
++        return;
++    }
++
++    const InventoryItem *pFound = nullptr;
++
++    for (const InventoryItem &candidate : pOwner->inventory)
++    {
++        if (x >= candidate.gridX && x < candidate.gridX + candidate.width && y >= candidate.gridY
++            && y < candidate.gridY + candidate.height)
++        {
++            pFound = &candidate;
++            break;
++        }
++    }
++
++    const ItemDefinition *pDefinition = pFound != nullptr ? pItemTable->get(pFound->objectDescriptionId) : nullptr;
++
++    if (pDefinition == nullptr)
++    {
++        return;
++    }
++
++    const CharacterDollTypeEntry *pDollType = dollTypeFor(context, *pWearer);
++    const std::optional<CharacterEquipPlan> plan = GameMechanics::resolveCharacterEquipPlan(
++        *pWearer, *pDefinition, pItemTable, pDollType, std::nullopt, false);
++
++    if (!plan.has_value())
++    {
++        setStatus(context, GameMechanics::equipRefusalReason(*pWearer, *pDefinition, pDollType)
++                               .value_or(Engine::tr("Can't equip that item there")));
++        context.playSpeechReaction(toMember, SpeechId::CantEquip, true);
++        return;
++    }
++
++    InventoryItem item = {};
++
++    if (!party.takeItemFromMemberInventoryCell(member, uint8_t(x), uint8_t(y), item))
++    {
++        return;
++    }
++
++    std::optional<InventoryItem> heldReplacement;
++
++    if (!party.tryEquipItemOnMember(
++            toMember, plan->targetSlot, item, plan->displacedSlot, plan->autoStoreDisplacedItem, heldReplacement))
++    {
++        const std::string partyStatus = party.lastStatus();
++        placeOrStow(party, member, item, item.gridX, item.gridY);
++
++        setStatus(context, partyStatus.empty() || partyStatus == "inventory full" ? packFullText() : partyStatus);
++        return;
++    }
++
++    if (heldReplacement.has_value())
++    {
++        // What was worn before goes where the new item was, else anywhere it fits.
++        placeOrStow(party, member, *heldReplacement, item.gridX, item.gridY);
++    }
++}
++
++void runUnequip(GameplayScreenRuntime &context, Party &party, size_t member, int slotIndex)
++{
++    const Character *pCharacter = party.member(member);
++
++    if (pCharacter == nullptr || slotIndex < 0 || slotIndex > int(EquipmentSlot::Ring6))
++    {
++        return;
++    }
++
++    if (!GameMechanics::canAct(*pCharacter))
++    {
++        setStatus(context, Engine::tr("Can't do that"));
++        return;
++    }
++
++    const EquipmentSlot slot = EquipmentSlot(slotIndex);
++    InventoryItem item = {};
++
++    if (!party.takeEquippedItemFromMember(member, slot, item))
++    {
++        return;
++    }
++
++    if (party.tryAutoPlaceItemInMemberInventory(member, item))
++    {
++        return;
++    }
++
++    // No room: it stays worn.
++    if (!party.replaceEquippedItem(member, slot, item))
++    {
++        stowLooseItem(party, member, item);
++    }
++
++    setStatus(context, packFullText());
++}
++
++int slotIndexFromName(const std::string &name)
++{
++    for (const EquipmentSlot slot : AllSlots)
++    {
++        if (name == slotName(slot))
++        {
++            return int(slot);
++        }
++    }
++
++    return -1;
++}
++
++void runCommand(GameplayScreenRuntime &context, const std::string &command)
++{
++    Party *pParty = context.party();
++
++    if (pParty == nullptr)
++    {
++        return;
++    }
++
++    std::istringstream stream(command);
++    std::string verb;
++    stream >> verb;
++    const auto validMember = [pParty](long index)
++    {
++        return index >= 0 && size_t(index) < pParty->memberCount();
++    };
++
++    if (verb == "move")
++    {
++        long member = -1, x = -1, y = -1, toMember = -1, toX = -1, toY = -1;
++        stream >> member >> x >> y >> toMember >> toX >> toY;
++
++        if (stream && validMember(member) && validMember(toMember) && x >= 0 && y >= 0 && toX >= 0 && toY >= 0
++            && x < 255 && y < 255 && toX < 255 && toY < 255)
++        {
++            runMove(context, *pParty, size_t(member), int(x), int(y), size_t(toMember), int(toX), int(toY));
++        }
++    }
++    else if (verb == "give" || verb == "equip")
++    {
++        long member = -1, x = -1, y = -1, toMember = -1;
++        stream >> member >> x >> y >> toMember;
++
++        if (stream && validMember(member) && validMember(toMember) && x >= 0 && y >= 0 && x < 255 && y < 255)
++        {
++            if (verb == "give")
++            {
++                runGive(context, *pParty, size_t(member), int(x), int(y), size_t(toMember));
++            }
++            else
++            {
++                runEquip(context, *pParty, size_t(member), int(x), int(y), size_t(toMember));
++            }
++        }
++    }
++    else if (verb == "unequip")
++    {
++        long member = -1;
++        std::string slot;
++        stream >> member >> slot;
++
++        if (validMember(member))
++        {
++            runUnequip(context, *pParty, size_t(member), slotIndexFromName(slot));
++        }
++    }
++    else if (verb == "sort")
++    {
++        long member = -1;
++        stream >> member;
++
++        if (stream && validMember(member))
++        {
++            pParty->sortMemberInventory(size_t(member));
++        }
++    }
++}
++
++void runCommands(GameplayScreenRuntime &context)
++{
++    std::deque<std::string> commands;
++    {
++        CompanionShared &state = shared();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        commands.swap(state.commands);
++    }
++
++    for (const std::string &command : commands)
++    {
++        runCommand(context, command);
++    }
++}
++}
++
++void CompanionBridge::update(GameplayScreenRuntime &context)
++{
++    const Clock::time_point now = Clock::now();
++    {
++        CompanionShared &state = shared();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        state.lastUpdate = now;
++        state.everUpdated = true;
++    }
++
++    CompanionGameState &game = gameState();
++    const uint32_t statusBefore = game.statusSequence;
++    bool hadCommands = false;
++    {
++        CompanionShared &state = shared();
++        std::lock_guard<std::mutex> lock(state.mutex);
++        hadCommands = !state.commands.empty();
++    }
++
++    if (hadCommands)
++    {
++        runCommands(context);
++    }
++
++    serveImageRequests(context);
++
++    if (!hadCommands && now - game.lastSnapshot < SnapshotInterval)
++    {
++        return;
++    }
++
++    game.lastSnapshot = now;
++    const Party *pParty = context.partyReadOnly();
++
++    if (pParty == nullptr)
++    {
++        return;
++    }
++
++    std::string snapshot = "{";
++    appendMap(snapshot, context, now);
++    appendJournal(snapshot, context, *pParty);
++    appendMembers(snapshot, context, *pParty);
++    snapshot += ",\"status\":";
++    appendJsonString(snapshot, game.statusSequence != statusBefore || hadCommands ? game.status : std::string());
++    snapshot += ",\"statusSeq\":" + std::to_string(game.statusSequence) + "}";
++
++    CompanionShared &state = shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++
++    if (snapshot != state.snapshot)
++    {
++        state.snapshot = std::move(snapshot);
++        ++state.revision;
++    }
++}
++
++bool CompanionBridge::live()
++{
++    CompanionShared &state = shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    return state.everUpdated && Clock::now() - state.lastUpdate < LiveTimeout;
++}
++
++std::string CompanionBridge::snapshotIfNewer(uint64_t knownRevision, uint64_t &revision)
++{
++    CompanionShared &state = shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    revision = state.revision;
++    return state.revision != knownRevision ? state.snapshot : std::string();
++}
++
++bool CompanionBridge::image(const std::string &key, int &width, int &height, std::vector<uint32_t> &pixels)
++{
++    CompanionShared &state = shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    const auto found = state.images.find(key);
++
++    if (found != state.images.end())
++    {
++        width = found->second.width;
++        height = found->second.height;
++        pixels = found->second.pixels;
++        return true;
++    }
++
++    if (!state.missingImages.contains(key)
++        && std::find(state.imageRequests.begin(), state.imageRequests.end(), key) == state.imageRequests.end())
++    {
++        state.imageRequests.push_back(key);
++    }
++
++    return false;
++}
++
++void CompanionBridge::pushCommand(const std::string &command)
++{
++    CompanionShared &state = shared();
++    std::lock_guard<std::mutex> lock(state.mutex);
++
++    if (state.commands.size() < 64)
++    {
++        state.commands.push_back(command);
++    }
++}
++}
+diff --git a/game/companion/CompanionBridge.h b/game/companion/CompanionBridge.h
+new file mode 100644
+index 000000000..8b430fa6a
+--- /dev/null
++++ b/game/companion/CompanionBridge.h
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++// The second-screen companion (OpenYAMM DualS): a touch screen on a dual-screen handheld's other display that shows
++// the journal map, quests, notes and the party's inventories, and moves and equips items.
++//
++// The game thread calls update() once per gameplay frame: it runs the commands the companion queued (through the
++// party's own inventory and equip rules) and refreshes the snapshot and images. The companion's UI thread only reads
++// copies through the other functions, which are safe to call from any thread.
++namespace OpenYAMM::Game
++{
++class GameplayScreenRuntime;
++
++namespace CompanionBridge
++{
++void update(GameplayScreenRuntime &context);
++
++// True while gameplay frames are arriving (false in menus, loading and when the game is paused in the background).
++bool live();
++
++// The latest snapshot (JSON) when its revision differs from knownRevision; empty otherwise.
++std::string snapshotIfNewer(uint64_t knownRevision, uint64_t &revision);
++
++// An image named by the snapshot ("map#3", "icon:<name>", "face:<name>"). Returns false and asks the game thread to
++// load it when it is not ready yet. Pixels are 0xAARRGGBB.
++bool image(const std::string &key, int &width, int &height, std::vector<uint32_t> &pixels);
++
++// A command line from the companion, run on the game thread at the next update():
++//   move <member> <x> <y> <toMember> <toX> <toY>
++//   give <member> <x> <y> <toMember>
++//   equip <member> <x> <y> <toMember>
++//   unequip <member> <slot>
++//   sort <member>
++void pushCommand(const std::string &command);
++}
++}
