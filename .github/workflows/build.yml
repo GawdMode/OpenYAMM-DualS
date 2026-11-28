@@ -61,7 +61,8 @@ jobs:
       - name: Resolve the version
         working-directory: openyamm
         run: |
-          code="$(packaging/android_version_code.sh)"
+          # OpenYAMM's own code for the commit, plus this repo's build number: every DualS build installs over the last.
+          code="$(( $(packaging/android_version_code.sh) + ${{ github.run_number }} ))"
           echo "OPENYAMM_ANDROID_VERSION_CODE=$code" >> "$GITHUB_ENV"
           echo "OPENYAMM_ANDROID_VERSION_NAME=duals-${{ github.run_number }}" >> "$GITHUB_ENV"
 
@@ -117,6 +118,29 @@ jobs:
           mkdir -p ../out
           cp "$apk" ../out/OpenYAMM-DualS.apk
 
+      - name: Write the app's update file
+        run: |
+          # The app's update check reads this from the latest release (android/.../companion/DualsAppUpdate.java).
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          apk = "out/OpenYAMM-DualS.apk"
+          build = int(os.environ["GITHUB_RUN_NUMBER"])
+          notes = subprocess.run(["git", "-C", "duals", "log", "-1", "--format=%s"],
+                                 capture_output=True, text=True).stdout.strip()
+          with open(apk, "rb") as f:
+              digest = hashlib.sha256(f.read()).hexdigest()
+          update = {
+              "build": build,
+              "apk_url": f"https://github.com/GawdMode/OpenYAMM-DualS/releases/download/build-{build}/OpenYAMM-DualS.apk",
+              "size": os.path.getsize(apk),
+              "sha256": digest,
+              "notes": notes,
+          }
+          with open("out/duals-update.json", "w") as f:
+              json.dump(update, f, indent=2)
+          print(json.dumps(update, indent=2))
+          PY
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -130,4 +154,6 @@ jobs:
             **Download:** `OpenYAMM-DualS.apk` below. It installs as a separate app called **OpenYAMM DualS** next to the official OpenYAMM. On first start it downloads the game content, like the official app.
 
             Not affiliated with OpenYAMM or its developer: please report problems with this build in this repo's [Issues](https://github.com/${{ github.repository }}/issues). Based on OpenYAMM commit `${{ env.OPENYAMM_COMMIT }}`. Licensed under GPL-3.0-or-later; the changes are in [duals.patch](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/duals.patch).
-          files: out/*.apk
+          files: |
+            out/OpenYAMM-DualS.apk
+            out/duals-update.json

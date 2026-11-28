@@ -95,14 +95,15 @@ index 000000000..02c9157f0
 +    OpenYAMM::Game::SecondScreen::pushTouch(action, fingerId, x, y);
 +}
 diff --git a/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java b/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java
-index 578eb8be3..1d06cc089 100644
+index 578eb8be3..f20a67a51 100644
 --- a/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java
 +++ b/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java
-@@ -13,10 +13,14 @@ import android.view.WindowInsetsController;
+@@ -13,10 +13,15 @@ import android.view.WindowInsetsController;
  import android.view.WindowManager;
  
  import org.libsdl.app.SDLActivity;
 +import org.openyamm.android.companion.CompanionSecondScreen;
++import org.openyamm.android.companion.DualsAppUpdate;
  
  import java.io.IOException;
  
@@ -113,7 +114,7 @@ index 578eb8be3..1d06cc089 100644
      private static final int IMMERSIVE_SYSTEM_UI_FLAGS =
          View.SYSTEM_UI_FLAG_FULLSCREEN |
          View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
-@@ -58,6 +62,7 @@ public class OpenYammActivity extends SDLActivity {
+@@ -58,6 +63,7 @@ public class OpenYammActivity extends SDLActivity {
          }
          applyImmersiveMode();
          installTextInputViewOptions();
@@ -121,7 +122,7 @@ index 578eb8be3..1d06cc089 100644
      }
  
      @Override
-@@ -65,6 +70,18 @@ public class OpenYammActivity extends SDLActivity {
+@@ -65,6 +71,18 @@ public class OpenYammActivity extends SDLActivity {
          super.onResume();
          applyImmersiveMode();
          installTextInputViewOptions();
@@ -140,6 +141,165 @@ index 578eb8be3..1d06cc089 100644
      }
  
      @Override
+@@ -119,6 +137,17 @@ public class OpenYammActivity extends SDLActivity {
+         final Context context = getContext();
+         updaterResult = "checking|||";
+         new Thread(() -> {
++            // OpenYAMM DualS: a newer DualS build (GitHub releases) is offered first; the menu's Update button opens
++            // the update screen, which downloads and installs it.
++            try {
++                DualsAppUpdate.Release app = DualsAppUpdate.fetchLatest();
++                if (DualsAppUpdate.isNewer(context, app)) {
++                    updaterResult = "available|DualS build " + app.build + "|" + app.size + "|"
++                        + app.notes.replace('|', '/');
++                    return;
++                }
++            } catch (IOException ignored) {
++            }
+             try {
+                 OpenYammUpdater.Manifest manifest = OpenYammUpdater.fetchManifest(baseUrl);
+                 String installed = OpenYammUpdater.installedRelease(context);
+diff --git a/android/app/src/main/java/org/openyamm/android/OpenYammUpdateActivity.java b/android/app/src/main/java/org/openyamm/android/OpenYammUpdateActivity.java
+index 1053e53b9..cd65ec99b 100644
+--- a/android/app/src/main/java/org/openyamm/android/OpenYammUpdateActivity.java
++++ b/android/app/src/main/java/org/openyamm/android/OpenYammUpdateActivity.java
+@@ -1,5 +1,6 @@
+ package org.openyamm.android;
+ 
++import org.openyamm.android.companion.DualsAppUpdate;
+ import android.app.Activity;
+ import android.app.ActivityManager;
+ import android.app.PendingIntent;
+@@ -56,6 +57,11 @@ public class OpenYammUpdateActivity extends Activity {
+     private Button secondary;
+     private String baseUrl;
+     private OpenYammUpdater.Manifest manifest;
++    // OpenYAMM DualS: what an APK install is for (a DualS build or a content release), and the APK.
++    private String installTitle = "OpenYAMM DualS";
++    private File installApk;
++    // "Later" on a new DualS build: the content check goes on without it.
++    private boolean appUpdateDeclined;
+     private long totalBytes;
+     private boolean working;
+     // The first download started by itself (on Wi-Fi): the game starts by itself when it is done.
+@@ -153,6 +159,18 @@ public class OpenYammUpdateActivity extends Activity {
+         working = true;
+         show("OpenYAMM", "Checking for updates...", null, null, null, null, false);
+         new Thread(() -> {
++            // OpenYAMM DualS: a newer DualS build (GitHub) comes first; the game content after it.
++            if (!appUpdateDeclined) {
++                try {
++                    DualsAppUpdate.Release app = DualsAppUpdate.fetchLatest();
++                    if (DualsAppUpdate.isNewer(this, app)) {
++                        handler.post(() -> offerAppUpdate(app));
++                        return;
++                    }
++                } catch (IOException exception) {
++                    Log.w(TAG, "OpenYAMM DualS update check failed", exception);
++                }
++            }
+             try {
+                 OpenYammUpdater.Manifest found = OpenYammUpdater.fetchManifest(baseUrl);
+                 handler.post(() -> onChecked(found));
+@@ -172,10 +190,7 @@ public class OpenYammUpdateActivity extends Activity {
+             show("OpenYAMM " + installed, "OpenYAMM is up to date.", "Play", this::play, null, null, false);
+             return;
+         }
+-        if (found.appVersionCode < OpenYammUpdater.installedVersionCode(this)) {
+-            onFailed("This app is newer than OpenYAMM " + found.release + " on the update server.");
+-            return;
+-        }
++        // OpenYAMM DualS: its app version follows its own builds, not the server's release, so no app-newer check.
+         totalBytes = OpenYammUpdater.downloadSize(this, found);
+         String size = megabytes(totalBytes);
+         if (!contentReady && installed.isEmpty()) {
+@@ -197,6 +212,52 @@ public class OpenYammUpdateActivity extends Activity {
+                 contentReady ? "Later" : null, contentReady ? this::play : null, false);
+     }
+ 
++    private void offerAppUpdate(DualsAppUpdate.Release app) {
++        working = false;
++        if (updateConfirmed) {
++            downloadAppUpdate(app);
++            return;
++        }
++        String notes = app.notes.isEmpty() ? "" : "\n\n" + app.notes;
++        show(app.title(), "A new version of OpenYAMM DualS is ready (" + megabytes(app.size)
++                + "). Your saves and game data stay as they are." + notes, "Update", () -> downloadAppUpdate(app),
++                "Later", () -> {
++                    appUpdateDeclined = true;
++                    check();
++                }, false);
++    }
++
++    private void downloadAppUpdate(DualsAppUpdate.Release app) {
++        working = true;
++        cancel.set(false);
++        doneBytes.set(0);
++        totalBytes = app.size;
++        show(app.title(), "Downloading...", null, null, "Cancel", () -> cancel.set(true), true);
++        updateProgress();
++        new Thread(() -> {
++            try {
++                File content = OpenYammUpdater.contentDirectory(this);
++                if (!content.isDirectory() && !content.mkdirs()) {
++                    throw new IOException("Cannot create " + content);
++                }
++                File apk = new File(content, "duals-update.apk");
++                OpenYammUpdater.download(app.apkUrl, apk, app.size, app.sha256, cancel, doneBytes::addAndGet);
++                handler.post(() -> {
++                    working = false;
++                    installTitle = app.title();
++                    installApk = apk;
++                    show(app.title(), "Install the new version to finish the update. Android asks you to allow it "
++                            + "once.", "Install", () -> installApp(apk), null, null, false);
++                });
++            } catch (IOException exception) {
++                Log.e(TAG, "OpenYAMM DualS download failed", exception);
++                String reason = cancel.get() ? "The download was cancelled; it continues where it stopped."
++                        : "The download failed: " + exception.getMessage();
++                handler.post(() -> onFailed(reason));
++            }
++        }, "OpenYAMM DualS download").start();
++    }
++
+     private void onFailed(String text) {
+         working = false;
+         boolean contentReady = OpenYammUpdater.contentReady(this);
+@@ -292,6 +353,8 @@ public class OpenYammUpdateActivity extends Activity {
+                 doneBytes::addAndGet);
+         handler.post(() -> {
+             working = false;
++            installTitle = "OpenYAMM " + release.release;
++            installApk = apk;
+             show("OpenYAMM " + release.release, "Install the new app to finish the update. Android asks you to "
+                     + "allow it once.", "Install", () -> installApp(apk), null, null, false);
+         });
+@@ -319,7 +382,7 @@ public class OpenYammUpdateActivity extends Activity {
+                 PendingIntent result = PendingIntent.getActivity(this, 0, intent, flags);
+                 session.commit(result.getIntentSender());
+             }
+-            show("OpenYAMM " + manifest.release, "Installing...", null, null, null, null, false);
++            show(installTitle, "Installing...", null, null, null, null, false);
+         } catch (IOException | RuntimeException exception) {
+             Log.e(TAG, "APK installation failed", exception);
+             onFailed("The installation failed: " + exception.getMessage());
+@@ -336,12 +399,12 @@ public class OpenYammUpdateActivity extends Activity {
+             return;
+         }
+         if (status == PackageInstaller.STATUS_SUCCESS) {
+-            show("OpenYAMM " + manifest.release, "The update is installed.", "Play", this::play, null, null, false);
++            show(installTitle, "The update is installed.", "Play", this::play, null, null, false);
+             return;
+         }
+         String reason = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+-        File apk = new File(OpenYammUpdater.contentDirectory(this), "update.apk");
+-        show("OpenYAMM " + manifest.release, "The new app was not installed" + (reason != null ? ": " + reason : ".")
++        File apk = installApk != null ? installApk : new File(OpenYammUpdater.contentDirectory(this), "update.apk");
++        show(installTitle, "The new app was not installed" + (reason != null ? ": " + reason : ".")
+                 + " Your current version keeps working.", "Try Again", () -> installApp(apk),
+                 OpenYammUpdater.contentReady(this) ? "Play" : null, this::play, false);
+     }
 diff --git a/android/app/src/main/java/org/openyamm/android/OpenYammUpdater.java b/android/app/src/main/java/org/openyamm/android/OpenYammUpdater.java
 index 4dce93f97..29926f614 100644
 --- a/android/app/src/main/java/org/openyamm/android/OpenYammUpdater.java
@@ -378,6 +538,114 @@ index 000000000..5c1ad7172
 +            }
 +            return true;
 +        }
++    }
++}
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/DualsAppUpdate.java b/android/app/src/main/java/org/openyamm/android/companion/DualsAppUpdate.java
+new file mode 100644
+index 000000000..8b0a7a1ed
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/DualsAppUpdate.java
+@@ -0,0 +1,102 @@
++package org.openyamm.android.companion;
++
++import android.content.Context;
++import android.content.pm.PackageInfo;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * OpenYAMM DualS app updates: new versions come from the GawdMode/OpenYAMM-DualS GitHub releases (the game's content
++ * still comes from OpenYAMM's own update server). Each release carries duals-update.json, which names its build
++ * number, APK, size and SHA-256; GitHub's "latest release" link always points at the newest one.
++ */
++public final class DualsAppUpdate {
++    private static final String LATEST_URL =
++        "https://github.com/GawdMode/OpenYAMM-DualS/releases/latest/download/duals-update.json";
++    private static final Pattern BUILD = Pattern.compile("duals-(\\d+)");
++
++    public static final class Release {
++        public int build;
++        public String apkUrl;
++        public long size;
++        public String sha256;
++        public String notes;
++
++        public String title() {
++            return "OpenYAMM DualS build " + build;
++        }
++    }
++
++    private DualsAppUpdate() {
++    }
++
++    /** The newest release, or null when the update file is missing or unreadable. */
++    public static Release fetchLatest() throws IOException {
++        HttpURLConnection connection = (HttpURLConnection) new URL(LATEST_URL).openConnection();
++        connection.setConnectTimeout(15000);
++        connection.setReadTimeout(30000);
++        connection.setInstanceFollowRedirects(true);
++        connection.setRequestProperty("User-Agent", "OpenYAMM-DualS-Android");
++        try {
++            int status = connection.getResponseCode();
++            if (status == 404) {
++                return null;
++            }
++            if (status != 200) {
++                throw new IOException("GitHub answered HTTP " + status);
++            }
++            try (InputStream input = connection.getInputStream()) {
++                ByteArrayOutputStream output = new ByteArrayOutputStream();
++                byte[] buffer = new byte[16 * 1024];
++                for (int read = input.read(buffer); read >= 0; read = input.read(buffer)) {
++                    output.write(buffer, 0, read);
++                    if (output.size() > 1 << 20) {
++                        throw new IOException("The update file is too large");
++                    }
++                }
++                JSONObject json = new JSONObject(new String(output.toByteArray(), StandardCharsets.UTF_8));
++                Release release = new Release();
++                release.build = json.getInt("build");
++                release.apkUrl = json.getString("apk_url");
++                release.size = json.getLong("size");
++                release.sha256 = json.getString("sha256").toLowerCase(java.util.Locale.ROOT);
++                release.notes = json.optString("notes", "");
++                if (release.build <= 0 || release.size <= 0 || release.sha256.length() != 64
++                    || !release.apkUrl.startsWith("https://github.com/GawdMode/OpenYAMM-DualS/")) {
++                    return null;
++                }
++                return release;
++            } catch (JSONException exception) {
++                return null;
++            }
++        } finally {
++            connection.disconnect();
++        }
++    }
++
++    /** This app's build number (its version name is duals-N); 0 for a build made elsewhere. */
++    public static int installedBuild(Context context) {
++        try {
++            PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
++            Matcher matcher = BUILD.matcher(info.versionName != null ? info.versionName : "");
++            return matcher.matches() ? Integer.parseInt(matcher.group(1)) : 0;
++        } catch (Exception exception) {
++            return 0;
++        }
++    }
++
++    public static boolean isNewer(Context context, Release release) {
++        int installed = installedBuild(context);
++        return release != null && installed > 0 && release.build > installed;
 +    }
 +}
 diff --git a/android/app/src/main/java/org/openyamm/android/companion/SecondScreenNative.java b/android/app/src/main/java/org/openyamm/android/companion/SecondScreenNative.java

@@ -39,8 +39,12 @@ folder from `Android/data/org.openyamm.android/files/` to the same place under `
 
 ## Updates
 
-New builds of OpenYAMM DualS appear on the [releases](../../releases) page and install over the old one (your saves
-stay). They follow OpenYAMM's own updates when this build is moved to a newer OpenYAMM version.
+OpenYAMM DualS checks for new versions itself, like the official app: when the main menu's update check finds a newer
+DualS build here, it offers **Update to OpenYAMM DualS build N**; the update downloads and installs over the old one
+(your saves and game data stay). The same screen also keeps the game's content up to date from OpenYAMM's own
+update server.
+
+You can always get the newest build from the [releases](../../releases) page too.
 
 ## How it's made
 
@@ -51,6 +55,8 @@ the commit named in the workflow, applies the patch and builds the APK the same 
   their own UI state and touch input, on the game's own thread, while play goes on.
 - `android/.../companion/`: gives the game a surface on the second display (Android's second-display support) and
   passes its touches on.
+- `android/.../companion/DualsAppUpdate.java`: finds a newer DualS build from this repo's latest release
+  (`duals-update.json`, written by the workflow) for the app's update screen.
 - Small hooks: the HUD's view and UI state can be switched for the second screen, one line in the game's frame,
   its own app name and id, and the in-app updater stops offering the official APK.
 
