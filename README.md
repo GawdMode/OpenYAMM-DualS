@@ -76,7 +76,7 @@ You can always get the newest build from the [releases](../../releases) page too
 ## How it's made
 
 `duals.patch` holds every change to OpenYAMM. GitHub Actions (`.github/workflows/build.yml`) downloads OpenYAMM at
-the commit named in the workflow, applies the patch and builds the APK the same way OpenYAMM's own builds are made.
+the release named in `openyamm.txt`, applies the patch and builds the APK the same way OpenYAMM's own builds are made.
 
 - `game/companion/SecondScreen.cpp`: draws the game's Journal and Character screen into a second framebuffer with
   their own UI state and touch input, on the game's own thread, while play goes on.

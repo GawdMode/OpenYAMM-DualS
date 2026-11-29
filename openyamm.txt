@@ -1,0 +1,3 @@
+# The OpenYAMM release OpenYAMM DualS is built on. follow-openyamm.yml updates this for each new OpenYAMM release.
+release=v3.5
+commit=77fa3d8287a4fbfaa22649e7e4574d24f14cf647

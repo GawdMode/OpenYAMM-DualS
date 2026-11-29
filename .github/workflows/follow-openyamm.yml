@@ -1,7 +1,7 @@
 name: Follow OpenYAMM releases
 
 # Once a day: when OpenYAMM publishes a new release (a vX.Y tag), check that duals.patch still applies to it. If it
-# does, move the build to that release and start "Build OpenYAMM DualS APK" (the app's updater then offers it). If it
+# does, move the build to that release (openyamm.txt) and start "Build OpenYAMM DualS APK" (the app's updater then offers it). If it
 # does not, open an issue so the patch can be brought up to date.
 
 on:
@@ -25,7 +25,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout this repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: duals
 
@@ -39,7 +39,7 @@ jobs:
           if [ -z "$commit" ]; then
             commit="$(git ls-remote "$OPENYAMM_REPO" "refs/tags/$tag" | cut -f1)"
           fi
-          current="$(grep -oP '^\s*OPENYAMM_COMMIT:\s*\K[0-9a-f]{40}' duals/.github/workflows/build.yml)"
+          current="$(grep -oP '^commit=\K[0-9a-f]{40}' duals/openyamm.txt)"
           echo "Newest release $tag at $commit; DualS is built on $current."
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
@@ -72,16 +72,11 @@ jobs:
         run: |
           tag="${{ steps.release.outputs.tag }}"
           commit="${{ steps.release.outputs.commit }}"
-          python3 - "$commit" "$tag" <<'PY'
-          import re, sys
-          commit, tag = sys.argv[1], sys.argv[2]
-          path = ".github/workflows/build.yml"
-          text = open(path).read()
-          text, count = re.subn(r"(?m)^(\s*OPENYAMM_COMMIT:\s*)[0-9a-f]{40}.*$",
-                                lambda m: f"{m.group(1)}{commit} # OpenYAMM {tag}", text)
-          assert count == 1, "OPENYAMM_COMMIT not found"
-          open(path, "w").write(text)
-          PY
+          {
+            echo "# The OpenYAMM release OpenYAMM DualS is built on. follow-openyamm.yml updates this for each new OpenYAMM release."
+            echo "release=$tag"
+            echo "commit=$commit"
+          } > openyamm.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "Follow OpenYAMM $tag"
