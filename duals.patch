@@ -1233,7 +1233,7 @@ index 28787c37a..d8916be48 100644
      ui/GameplayJournalProgress.cpp
      ui/GameplayJournalTrainers.cpp
 diff --git a/game/app/GameApplication.cpp b/game/app/GameApplication.cpp
-index e578b5f13..2858b22ef 100644
+index e578b5f13..09830fcb8 100644
 --- a/game/app/GameApplication.cpp
 +++ b/game/app/GameApplication.cpp
 @@ -1,4 +1,5 @@
@@ -1250,6 +1250,16 @@ index e578b5f13..2858b22ef 100644
                drawLoadingOverlay();
                updateScreenshotCaptureFrame();
            },
+@@ -16949,6 +16951,9 @@ void GameApplication::renderFrame(int width, int height, float mouseWheelDelta,
+     {
+         const uint64_t gameplayUpdateBeginTickCount = collectFrameDiagnostics ? SDL_GetTicksNS() : 0;
+         m_gameSession.updateGameplay(m_gameInputSystem.frame(), scaledGameplayDeltaSeconds, collectFrameDiagnostics);
++        // OpenYAMM DualS: a Journal or Character screen just opened in play goes to the second screen now, before
++        // the world is drawn (or left undrawn under it) on the main screen.
++        SecondScreen::takeOverScreens(m_gameSession.gameplayScreenRuntime());
+         const float turnBasedGameMinutes =
+             m_gameSession.turnBasedCombatRuntime().consumePendingGameTimeAdvanceMinutes();
+ 
 diff --git a/game/app/GameInputSystem.cpp b/game/app/GameInputSystem.cpp
 index f1b4fc9d0..46455e165 100644
 --- a/game/app/GameInputSystem.cpp
@@ -1859,10 +1869,10 @@ index 000000000..6b4c351d6
 +}
 diff --git a/game/companion/SecondScreen.cpp b/game/companion/SecondScreen.cpp
 new file mode 100644
-index 000000000..71f4ae21c
+index 000000000..4c47fa824
 --- /dev/null
 +++ b/game/companion/SecondScreen.cpp
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,639 @@
 +#include "game/companion/SecondScreen.h"
 +
 +#include "game/app/GameInputSystem.h"
@@ -2398,16 +2408,22 @@ index 000000000..71f4ae21c
 +    return screen().activeHudView;
 +}
 +
-+void SecondScreen::noteGameplayFrame(GameplayScreenRuntime &context)
++void SecondScreen::takeOverScreens(GameplayScreenRuntime &context)
 +{
 +    ScreenState &state = screen();
-+    state.gameplayThisFrame = true;
 +
 +    // Only with a display to show them on.
-+    if (bgfx::isValid(state.frameBuffer) && context.partyReadOnly() != nullptr)
++    if (bgfx::isValid(state.frameBuffer) && context.partyReadOnly() != nullptr && context.worldRuntime() != nullptr)
 +    {
 +        takeOverScreensOpenedInPlay(state, context);
 +    }
++}
++
++void SecondScreen::noteGameplayFrame(GameplayScreenRuntime &context)
++{
++    screen().gameplayThisFrame = true;
++    // Again, for anything opened after the input step (an event during the world update).
++    takeOverScreens(context);
 +}
 +
 +bool SecondScreen::gameScreensShown()
@@ -2498,10 +2514,10 @@ index 000000000..71f4ae21c
 +}
 diff --git a/game/companion/SecondScreen.h b/game/companion/SecondScreen.h
 new file mode 100644
-index 000000000..08d2d6c9d
+index 000000000..f6a937e3c
 --- /dev/null
 +++ b/game/companion/SecondScreen.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,49 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -2531,6 +2547,10 @@ index 000000000..08d2d6c9d
 +// second screen may show its screens, and takes the Journal or Character screen just opened in play before the main
 +// screen draws it.
 +void noteGameplayFrame(GameplayScreenRuntime &context);
++
++// Right after play reads its input (GameApplication::renderFrame): a Journal or Character screen just opened in play
++// moves to the second screen before the main screen draws the world, which it leaves out under a full-screen screen.
++void takeOverScreens(GameplayScreenRuntime &context);
 +
 +// From any thread: the second screen shows the game's screens now (false in menus, loading and with no display).
 +bool gameScreensShown();
