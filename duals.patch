@@ -16352,7 +16352,7 @@ index 000000000..c053426b9
 +}
 diff --git a/game/companion/SecondScreen.cpp b/game/companion/SecondScreen.cpp
 new file mode 100644
-index 000000000..1ffc7bfaf
+index 000000000..8b7e07d50
 --- /dev/null
 +++ b/game/companion/SecondScreen.cpp
 @@ -0,0 +1,680 @@
@@ -16875,7 +16875,7 @@ index 000000000..1ffc7bfaf
 +        GameplayHudOverlaySupport::updateCharacterDetailOverlay(context, width, height);
 +        GameplayHudOverlaySupport::updateSpellInspectOverlay(context, width, height);
 +        GameplayScreenController::updateStandardHudItemInspectOverlayFromMouse(
-+            context, input, width, height, true, false);
++            context, input, width, height, true);
 +
 +        // The stone strip above the screens, then the screens.
 +        if (state.contentOffsetY > 0)
