@@ -40,13 +40,17 @@ OpenYAMM, or buttons press twice):
 | X (top) | Spellbook |
 | L1 / R1 | Next party member / Turn-based combat |
 | L2 / R2 | Rest / Jump |
-| Select / Start | Journal (on the bottom screen) / Menu |
+| Select / Start | Journal (on the bottom screen) / Menu, and Back out of shops, talks and screens |
 | L3 / R3 | Always run / Centre the view |
 
 **Your own layout:** outside play (the main menu, the pause menu) the bottom screen shows the OpenYAMM DualS title
 card with **Controller settings**: tap any button to choose what it does, and set the look speed, both sticks' dead
 zones and inverted looking. Changes work at once and stay on the device. The buttons press the game's own actions,
 so changing an action's key in the game's controls settings keeps the button working.
+
+**Back:** Start already backs out of a shop, a conversation or an open screen. If you want a separate back button,
+give any button the **Back** action: it closes whatever is open and does nothing during plain play, so it never
+opens the pause menu by accident.
 
 ## Download
 
