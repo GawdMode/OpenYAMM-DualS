@@ -1869,10 +1869,10 @@ index 000000000..6b4c351d6
 +}
 diff --git a/game/companion/SecondScreen.cpp b/game/companion/SecondScreen.cpp
 new file mode 100644
-index 000000000..4c47fa824
+index 000000000..7bffc7857
 --- /dev/null
 +++ b/game/companion/SecondScreen.cpp
-@@ -0,0 +1,639 @@
+@@ -0,0 +1,678 @@
 +#include "game/companion/SecondScreen.h"
 +
 +#include "game/app/GameInputSystem.h"
@@ -1897,13 +1897,16 @@ index 000000000..4c47fa824
 +#include "game/ui/GameplayUiOverlayOrchestrator.h"
 +#include "game/ui/GameplayUiRenderer.h"
 +#include "game/ui/GameplayUiRuntime.h"
++#include "game/ui/GameplayUiSkin.h"
 +
 +#include <SDL3/SDL.h>
 +#include <bgfx/bgfx.h>
++#include <bx/math.h>
 +
 +#include <algorithm>
 +#include <atomic>
 +#include <chrono>
++#include <cmath>
 +#include <condition_variable>
 +#include <deque>
 +#include <memory>
@@ -1970,6 +1973,11 @@ index 000000000..4c47fa824
 +
 +    // What it shows.
 +    bool gameplayThisFrame = false;
++    // The screens are laid out for 4:3: on a taller display they sit on its bottom edge (where the HUD's party bar is
++    // anchored), and the strip above them shows the game's stone surface.
++    int contentHeight = 0;
++    int contentOffsetY = 0;
++    int activeScissorOffsetY = 0;
 +    uint64_t lastDrawNanoseconds = 0;
 +    float pendingDeltaSeconds = 0.0f;
 +    uint16_t activeHudView = MainHudView;
@@ -2032,6 +2040,9 @@ index 000000000..4c47fa824
 +            state.pWindow = shared.pWindow;
 +            state.width = shared.width;
 +            state.height = shared.height;
++            state.contentHeight = std::min(state.height, static_cast<int>(std::lround(state.width * 3.0 / 4.0)));
++            state.contentOffsetY = state.height - state.contentHeight > 8 ? state.height - state.contentHeight : 0;
++            state.contentHeight = state.height - state.contentOffsetY;
 +
 +            if (state.pWindow != nullptr && state.width > 0 && state.height > 0)
 +            {
@@ -2074,7 +2085,11 @@ index 000000000..4c47fa824
 +        event.tfinger.timestamp = SDL_GetTicksNS();
 +        event.tfinger.fingerID = static_cast<SDL_FingerID>(touch.fingerId);
 +        event.tfinger.x = touch.x;
-+        event.tfinger.y = touch.y;
++        // Touches in the screens' own coordinates (the strip above them is out of their range).
++        event.tfinger.y = state.contentHeight > 0
++            ? (touch.y * static_cast<float>(state.height) - static_cast<float>(state.contentOffsetY))
++                / static_cast<float>(state.contentHeight)
++            : touch.y;
 +        event.tfinger.pressure = touch.action >= 2 ? 0.0f : 1.0f;
 +        state.input.handleSdlEvent(event);
 +
@@ -2284,7 +2299,7 @@ index 000000000..4c47fa824
 +    }
 +
 +    const int width = state.width;
-+    const int height = state.height;
++    const int height = state.contentHeight > 0 ? state.contentHeight : state.height;
 +
 +    // Touch only: the controller and keys keep playing the game on the main screen.
 +    {
@@ -2379,8 +2394,27 @@ index 000000000..4c47fa824
 +        GameplayScreenController::updateStandardHudItemInspectOverlayFromMouse(
 +            context, input, width, height, true, false);
 +
++        // The stone strip above the screens, then the screens.
++        if (state.contentOffsetY > 0)
++        {
++            GameplayUiSkin::renderSurface(context,
++                {0.0f, -static_cast<float>(state.contentOffsetY), static_cast<float>(width),
++                    static_cast<float>(state.contentOffsetY), static_cast<float>(height) / 480.0f});
++        }
++
 +        renderScreens(context, width, height);
++
++        // The screens drew in a width x height space; place it on the display's bottom edge. (The view rect and
++        // transform set last in a frame are the ones bgfx uses; clip rectangles move along in the flush.)
++        float projection[16] = {};
++        bx::mtxOrtho(projection, 0.0f, static_cast<float>(width), static_cast<float>(height),
++            -static_cast<float>(state.contentOffsetY), 0.0f, 1000.0f, 0.0f, bgfx::getCaps()->homogeneousDepth);
++        bgfx::setViewRect(
++            SecondScreenHudView, 0, 0, static_cast<uint16_t>(state.width), static_cast<uint16_t>(state.height));
++        bgfx::setViewTransform(SecondScreenHudView, nullptr, projection);
++        state.activeScissorOffsetY = state.contentOffsetY;
 +        uiRuntime.flushHudDrawList();
++        state.activeScissorOffsetY = 0;
 +
 +        // What happened down here ("Pack is Full!", a spell's result) shows in the game's status bar up top.
 +        const std::string &eventText = context.statusBarState().eventText;
@@ -2406,6 +2440,11 @@ index 000000000..4c47fa824
 +uint16_t SecondScreen::activeHudViewId()
 +{
 +    return screen().activeHudView;
++}
++
++int SecondScreen::activeHudScissorOffsetY()
++{
++    return screen().activeScissorOffsetY;
 +}
 +
 +void SecondScreen::takeOverScreens(GameplayScreenRuntime &context)
@@ -2514,10 +2553,10 @@ index 000000000..4c47fa824
 +}
 diff --git a/game/companion/SecondScreen.h b/game/companion/SecondScreen.h
 new file mode 100644
-index 000000000..f6a937e3c
+index 000000000..971fbf2c9
 --- /dev/null
 +++ b/game/companion/SecondScreen.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,52 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -2542,6 +2581,9 @@ index 000000000..f6a937e3c
 +{
 +// The bgfx view the HUD draws to now: the main HUD view, or the second screen's while it is drawn.
 +uint16_t activeHudViewId();
++
++// How far down the HUD's clip rectangles move now: 0, or the second screen's offset while it is flushed.
++int activeHudScissorOffsetY();
 +
 +// Gameplay is about to draw this frame (GameSession::renderGameplayUi, after input, before the HUD and screens): the
 +// second screen may show its screens, and takes the Journal or Character screen just opened in play before the main
@@ -2623,6 +2665,29 @@ index 3b7cfa9a4..b716ba297 100644
  }
  
  void renderRestHourglass(GameplayScreenRuntime &context,
+diff --git a/game/ui/GameplayUiRuntime.cpp b/game/ui/GameplayUiRuntime.cpp
+index f4765b61b..61148dd1f 100644
+--- a/game/ui/GameplayUiRuntime.cpp
++++ b/game/ui/GameplayUiRuntime.cpp
+@@ -1,4 +1,5 @@
+ #include "game/ui/GameplayUiRuntime.h"
++#include "game/companion/SecondScreen.h"
+ 
+ #include "game/render/ActorModelPreview.h"
+ #include "game/gameplay/Mm9DialogueSpeaker.h"
+@@ -2192,8 +2193,10 @@ void GameplayUiRuntime::flushHudDrawList() const
+ 
+             if (command.state.clipped)
+             {
+-                bgfx::setScissor(command.state.scissorX, command.state.scissorY, command.state.scissorWidth,
+-                    command.state.scissorHeight);
++                // OpenYAMM DualS: the second screen draws its screens moved down (SecondScreen.cpp).
++                bgfx::setScissor(command.state.scissorX,
++                    static_cast<uint16_t>(command.state.scissorY + SecondScreen::activeHudScissorOffsetY()),
++                    command.state.scissorWidth, command.state.scissorHeight);
+             }
+ 
+             bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_BLEND_ALPHA);
 diff --git a/game/ui/GameplayUiRuntime.h b/game/ui/GameplayUiRuntime.h
 index e799878e2..5bb0d5cbe 100644
 --- a/game/ui/GameplayUiRuntime.h
