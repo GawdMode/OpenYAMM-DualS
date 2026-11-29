@@ -1,4 +1,6 @@
-# OpenYAMM DualS
+<p align="center">
+  <img src="docs/header.png" alt="OpenYAMM DualS: Might and Magic VI-VIII on the AYN Thor, with the inventory on the bottom screen" width="100%">
+</p>
 
 An unofficial build of [OpenYAMM](https://github.com/pjasicek/openyamm), the open rebuild of
 **Might and Magic VI, VII and VIII**, made for dual-screen Android handhelds like the **AYN Thor**.
