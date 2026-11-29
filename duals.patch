@@ -26,18 +26,21 @@ index 6775f6697..8410f079d 100644
  target_include_directories(main
 diff --git a/android/app/src/main/cpp/openyamm_companion_jni.cpp b/android/app/src/main/cpp/openyamm_companion_jni.cpp
 new file mode 100644
-index 000000000..02c9157f0
+index 000000000..fb6b785b4
 --- /dev/null
 +++ b/android/app/src/main/cpp/openyamm_companion_jni.cpp
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,94 @@
 +// OpenYAMM DualS: the second display's surface and touches (SecondScreenNative.java) for SecondScreen.cpp, which
 +// draws the game's Journal and Character screen there.
 +
++#include "game/companion/ControllerInput.h"
 +#include "game/companion/SecondScreen.h"
 +
 +#include <android/native_window.h>
 +#include <android/native_window_jni.h>
 +#include <jni.h>
++
++#include <string>
 +
 +namespace
 +{
@@ -94,15 +97,43 @@ index 000000000..02c9157f0
 +{
 +    OpenYAMM::Game::SecondScreen::pushTouch(action, fingerId, x, y);
 +}
++
++extern "C" JNIEXPORT jboolean JNICALL Java_org_openyamm_android_companion_SecondScreenNative_nativeGameScreensShown(
++    JNIEnv *, jclass)
++{
++    return OpenYAMM::Game::SecondScreen::gameScreensShown() ? JNI_TRUE : JNI_FALSE;
++}
++
++// The controller settings as "name=value" lines (ControllerSettings.java, ControllerInput::setConfig).
++extern "C" JNIEXPORT void JNICALL Java_org_openyamm_android_companion_SecondScreenNative_nativeSetControllerConfig(
++    JNIEnv *pEnvironment, jclass, jstring config)
++{
++    if (config == nullptr)
++    {
++        return;
++    }
++
++    const char *pChars = pEnvironment->GetStringUTFChars(config, nullptr);
++
++    if (pChars == nullptr)
++    {
++        return;
++    }
++
++    const std::string text = pChars;
++    pEnvironment->ReleaseStringUTFChars(config, pChars);
++    OpenYAMM::Game::ControllerInput::setConfig(text);
++}
 diff --git a/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java b/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java
-index 578eb8be3..f20a67a51 100644
+index 578eb8be3..0c8aaf7dd 100644
 --- a/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java
 +++ b/android/app/src/main/java/org/openyamm/android/OpenYammActivity.java
-@@ -13,10 +13,15 @@ import android.view.WindowInsetsController;
+@@ -13,10 +13,16 @@ import android.view.WindowInsetsController;
  import android.view.WindowManager;
  
  import org.libsdl.app.SDLActivity;
 +import org.openyamm.android.companion.CompanionSecondScreen;
++import org.openyamm.android.companion.ControllerSettings;
 +import org.openyamm.android.companion.DualsAppUpdate;
  
  import java.io.IOException;
@@ -114,15 +145,17 @@ index 578eb8be3..f20a67a51 100644
      private static final int IMMERSIVE_SYSTEM_UI_FLAGS =
          View.SYSTEM_UI_FLAG_FULLSCREEN |
          View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
-@@ -58,6 +63,7 @@ public class OpenYammActivity extends SDLActivity {
+@@ -58,6 +64,9 @@ public class OpenYammActivity extends SDLActivity {
          }
          applyImmersiveMode();
          installTextInputViewOptions();
 +        companionSecondScreen = new CompanionSecondScreen(this);
++        // The player's controller settings (set on the second screen's title card).
++        ControllerSettings.push(this);
      }
  
      @Override
-@@ -65,6 +71,18 @@ public class OpenYammActivity extends SDLActivity {
+@@ -65,6 +74,18 @@ public class OpenYammActivity extends SDLActivity {
          super.onResume();
          applyImmersiveMode();
          installTextInputViewOptions();
@@ -141,7 +174,7 @@ index 578eb8be3..f20a67a51 100644
      }
  
      @Override
-@@ -119,6 +137,17 @@ public class OpenYammActivity extends SDLActivity {
+@@ -119,6 +140,17 @@ public class OpenYammActivity extends SDLActivity {
          final Context context = getContext();
          updaterResult = "checking|||";
          new Thread(() -> {
@@ -316,10 +349,10 @@ index 4dce93f97..29926f614 100644
      static long downloadSize(Context context, Manifest manifest) {
 diff --git a/android/app/src/main/java/org/openyamm/android/companion/CompanionSecondScreen.java b/android/app/src/main/java/org/openyamm/android/companion/CompanionSecondScreen.java
 new file mode 100644
-index 000000000..14a9acfac
+index 000000000..09c00282c
 --- /dev/null
 +++ b/android/app/src/main/java/org/openyamm/android/companion/CompanionSecondScreen.java
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,256 @@
 +package org.openyamm.android.companion;
 +
 +import android.app.Activity;
@@ -336,7 +369,9 @@ index 000000000..14a9acfac
 +import android.view.MotionEvent;
 +import android.view.SurfaceHolder;
 +import android.view.SurfaceView;
++import android.view.View;
 +import android.view.WindowManager;
++import android.widget.FrameLayout;
 +
 +/**
 + * OpenYAMM DualS: gives the game a surface on a second display (the AYN Thor's bottom screen), where it draws its own
@@ -453,7 +488,27 @@ index 000000000..14a9acfac
 +    }
 +
 +    private static final class SurfacePresentation extends Presentation {
++        private static final long POLL_MILLISECONDS = 250;
++
 +        private final Activity activity;
++        private final Handler handler = new Handler(Looper.getMainLooper());
++        private MenuPanel menuPanel;
++        // Outside play (menus, loading) the title card and controller settings cover the game's surface.
++        private final Runnable poll = new Runnable() {
++            @Override
++            public void run() {
++                if (menuPanel != null) {
++                    boolean inPlay = SecondScreenNative.gameScreensShown();
++                    if (inPlay && menuPanel.getVisibility() == View.VISIBLE) {
++                        menuPanel.showTitle();
++                        menuPanel.setVisibility(View.GONE);
++                    } else if (!inPlay && menuPanel.getVisibility() != View.VISIBLE) {
++                        menuPanel.setVisibility(View.VISIBLE);
++                    }
++                }
++                handler.postDelayed(this, POLL_MILLISECONDS);
++            }
++        };
 +
 +        SurfacePresentation(Activity activity, Display display) {
 +            super(activity, display);
@@ -468,7 +523,20 @@ index 000000000..14a9acfac
 +                getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
 +                    | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 +            }
-+            setContentView(new TouchSurfaceView(getContext()));
++            FrameLayout root = new FrameLayout(getContext());
++            root.addView(new TouchSurfaceView(getContext()), new FrameLayout.LayoutParams(
++                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
++            menuPanel = new MenuPanel(getContext());
++            root.addView(menuPanel, new FrameLayout.LayoutParams(
++                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
++            setContentView(root);
++            handler.post(poll);
++        }
++
++        @Override
++        protected void onStop() {
++            handler.removeCallbacks(poll);
++            super.onStop();
 +        }
 +
 +        // If this window ever does receive controller input, hand it to the game.
@@ -539,6 +607,116 @@ index 000000000..14a9acfac
 +            }
 +            return true;
 +        }
++    }
++}
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/ControllerSettings.java b/android/app/src/main/java/org/openyamm/android/companion/ControllerSettings.java
+new file mode 100644
+index 000000000..4ded6ffea
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/ControllerSettings.java
+@@ -0,0 +1,104 @@
++package org.openyamm.android.companion;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++
++/**
++ * OpenYAMM DualS: the player's controller settings (which action each button does, look speed, dead zones), kept on
++ * the device and handed to the game (game/companion/ControllerInput.cpp, setConfig). The names match that file.
++ */
++public final class ControllerSettings {
++    private static final String PREFERENCES = "duals_controller";
++
++    /** Button setting names, their labels (the AYN Thor's), and their defaults. */
++    static final String[] BUTTONS = {"south", "east", "west", "north", "l1", "r1", "l2", "r2", "select", "start",
++        "l3", "r3"};
++    static final String[] BUTTON_LABELS = {"B  (bottom)", "A  (right)", "Y  (left)", "X  (top)", "L1", "R1", "L2",
++        "R2", "Select", "Start", "L3  (press left stick)", "R3  (press right stick)"};
++    static final String[] BUTTON_DEFAULTS = {"trigger", "attack", "cast_ready", "cast", "char_cycle", "combat",
++        "rest", "jump", "journal", "menu", "always_run", "center_view"};
++
++    /** Every action a button can do, with its label. */
++    static final String[] ACTIONS = {"trigger", "attack", "cast_ready", "cast", "char_cycle", "combat", "journal",
++        "quest_book", "inventory", "rest", "jump", "always_run", "auto_walk", "center_view", "look_up", "look_down",
++        "fly_up", "fly_down", "land", "use", "pass", "yell", "quick_ref", "history", "quick_save", "quick_load",
++        "double_speed", "gather_loot", "workbench", "menu", "none"};
++    static final String[] ACTION_LABELS = {"Talk / open / pick up", "Attack", "Cast ready spell", "Spellbook",
++        "Next party member", "Turn-based combat", "Journal (map)", "Quests", "Inventory", "Rest", "Jump",
++        "Always run", "Auto walk", "Centre view", "Look up", "Look down", "Fly up", "Fly down", "Land", "Use",
++        "Pass turn", "Yell", "Quick reference", "History", "Quick save", "Quick load", "Fast mode", "Gather loot",
++        "Workbench", "Menu", "Nothing"};
++
++    static final float LOOK_SPEED_DEFAULT = 1.0f;
++    static final float LOOK_DEAD_ZONE_DEFAULT = 0.15f;
++    static final float MOVE_DEAD_ZONE_DEFAULT = 0.3f;
++
++    private ControllerSettings() {
++    }
++
++    private static SharedPreferences preferences(Context context) {
++        return context.getApplicationContext().getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
++    }
++
++    static String button(Context context, int index) {
++        return preferences(context).getString("button_" + BUTTONS[index], BUTTON_DEFAULTS[index]);
++    }
++
++    static void setButton(Context context, int index, String action) {
++        preferences(context).edit().putString("button_" + BUTTONS[index], action).apply();
++        push(context);
++    }
++
++    static float lookSpeed(Context context) {
++        return preferences(context).getFloat("look_speed", LOOK_SPEED_DEFAULT);
++    }
++
++    static float lookDeadZone(Context context) {
++        return preferences(context).getFloat("look_dead_zone", LOOK_DEAD_ZONE_DEFAULT);
++    }
++
++    static float moveDeadZone(Context context) {
++        return preferences(context).getFloat("move_dead_zone", MOVE_DEAD_ZONE_DEFAULT);
++    }
++
++    static boolean invertLook(Context context) {
++        return preferences(context).getBoolean("invert_look", false);
++    }
++
++    static void setNumber(Context context, String name, float value) {
++        preferences(context).edit().putFloat(name, value).apply();
++        push(context);
++    }
++
++    static void setInvertLook(Context context, boolean invert) {
++        preferences(context).edit().putBoolean("invert_look", invert).apply();
++        push(context);
++    }
++
++    static void reset(Context context) {
++        preferences(context).edit().clear().apply();
++        push(context);
++    }
++
++    static String actionLabel(String action) {
++        for (int i = 0; i < ACTIONS.length; i++) {
++            if (ACTIONS[i].equals(action)) {
++                return ACTION_LABELS[i];
++            }
++        }
++        return action;
++    }
++
++    /** Hands the settings to the game; call once the game's library is loaded and after every change. */
++    public static void push(Context context) {
++        StringBuilder text = new StringBuilder();
++        for (int i = 0; i < BUTTONS.length; i++) {
++            text.append(BUTTONS[i]).append('=').append(button(context, i)).append('\n');
++        }
++        text.append("look_speed=").append(lookSpeed(context)).append('\n');
++        text.append("look_dead_zone=").append(lookDeadZone(context)).append('\n');
++        text.append("move_dead_zone=").append(moveDeadZone(context)).append('\n');
++        text.append("invert_look=").append(invertLook(context) ? "1" : "0").append('\n');
++        SecondScreenNative.setControllerConfig(text.toString());
 +    }
 +}
 diff --git a/android/app/src/main/java/org/openyamm/android/companion/DualsAppUpdate.java b/android/app/src/main/java/org/openyamm/android/companion/DualsAppUpdate.java
@@ -649,12 +827,323 @@ index 000000000..8b0a7a1ed
 +        return release != null && installed > 0 && release.build > installed;
 +    }
 +}
+diff --git a/android/app/src/main/java/org/openyamm/android/companion/MenuPanel.java b/android/app/src/main/java/org/openyamm/android/companion/MenuPanel.java
+new file mode 100644
+index 000000000..5dc0c0219
+--- /dev/null
++++ b/android/app/src/main/java/org/openyamm/android/companion/MenuPanel.java
+@@ -0,0 +1,305 @@
++package org.openyamm.android.companion;
++
++import android.content.Context;
++import android.graphics.Color;
++import android.graphics.Typeface;
++import android.graphics.drawable.Drawable;
++import android.graphics.drawable.GradientDrawable;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.MotionEvent;
++import android.view.View;
++import android.widget.Button;
++import android.widget.FrameLayout;
++import android.widget.GridLayout;
++import android.widget.ImageView;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.SeekBar;
++import android.widget.Switch;
++import android.widget.TextView;
++
++import java.util.Locale;
++
++/**
++ * OpenYAMM DualS: what the second screen shows outside play (the main menu, the pause menu, loading): a title card
++ * and the controller settings. In play the game's Journal and Character screen take the screen instead.
++ */
++final class MenuPanel extends FrameLayout {
++    private static final int BACKGROUND = Color.rgb(21, 17, 12);
++    private static final int PANEL = Color.rgb(36, 29, 20);
++    private static final int LINE = Color.rgb(75, 61, 41);
++    private static final int GOLD = Color.rgb(217, 178, 92);
++    private static final int TEXT = Color.rgb(234, 223, 200);
++    private static final int DIM = Color.rgb(156, 140, 110);
++
++    private final View titleCard;
++    private View settingsView;
++
++    MenuPanel(Context context) {
++        super(context);
++        setBackgroundColor(BACKGROUND);
++        titleCard = buildTitleCard();
++        addView(titleCard, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
++    }
++
++    /** Back to the title card (when play starts). */
++    void showTitle() {
++        if (settingsView != null) {
++            removeView(settingsView);
++            settingsView = null;
++        }
++        titleCard.setVisibility(VISIBLE);
++    }
++
++    private void showSettings() {
++        titleCard.setVisibility(GONE);
++        if (settingsView == null) {
++            settingsView = buildSettings();
++            addView(settingsView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
++        }
++    }
++
++    // The game's screens never see touches on this panel.
++    @Override
++    public boolean onTouchEvent(MotionEvent event) {
++        return true;
++    }
++
++    private int dp(float value) {
++        return Math.round(value * getResources().getDisplayMetrics().density);
++    }
++
++    private TextView text(String value, float sp, int color, boolean bold) {
++        TextView view = new TextView(getContext());
++        view.setText(value);
++        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
++        view.setTextColor(color);
++        view.setTypeface(bold ? Typeface.create(Typeface.SERIF, Typeface.BOLD) : Typeface.SERIF);
++        return view;
++    }
++
++    private Drawable rounded(int fill, int stroke) {
++        GradientDrawable drawable = new GradientDrawable();
++        drawable.setColor(fill);
++        drawable.setCornerRadius(dp(10));
++        if (stroke != 0) {
++            drawable.setStroke(dp(1.5f), stroke);
++        }
++        return drawable;
++    }
++
++    private Button button(String label, OnClickListener listener) {
++        Button button = new Button(getContext());
++        button.setText(label);
++        button.setAllCaps(false);
++        button.setTextColor(TEXT);
++        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
++        button.setTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD));
++        button.setBackground(rounded(Color.rgb(58, 46, 31), GOLD));
++        button.setPadding(dp(24), dp(10), dp(24), dp(10));
++        button.setOnClickListener(listener);
++        return button;
++    }
++
++    private View buildTitleCard() {
++        LinearLayout card = new LinearLayout(getContext());
++        card.setOrientation(LinearLayout.VERTICAL);
++        card.setGravity(Gravity.CENTER);
++        card.setPadding(dp(24), dp(24), dp(24), dp(24));
++
++        try {
++            Drawable icon = getContext().getPackageManager().getApplicationIcon(getContext().getPackageName());
++            ImageView image = new ImageView(getContext());
++            image.setImageDrawable(icon);
++            card.addView(image, new LinearLayout.LayoutParams(dp(96), dp(96)));
++        } catch (Exception ignored) {
++        }
++
++        TextView title = text("OpenYAMM DualS", 32, GOLD, true);
++        title.setGravity(Gravity.CENTER);
++        title.setPadding(0, dp(12), 0, 0);
++        card.addView(title);
++
++        TextView subtitle = text("Might and Magic VI · VII · VIII", 16, DIM, false);
++        subtitle.setGravity(Gravity.CENTER);
++        card.addView(subtitle);
++
++        TextView hint = text("In play, the Journal and the Inventory appear on this screen.", 16, TEXT, false);
++        hint.setGravity(Gravity.CENTER);
++        hint.setPadding(0, dp(24), 0, dp(24));
++        card.addView(hint);
++
++        card.addView(button("Controller settings", v -> showSettings()),
++            new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
++                LinearLayout.LayoutParams.WRAP_CONTENT));
++        return card;
++    }
++
++    private View buildSettings() {
++        Context context = getContext();
++        ScrollView scroll = new ScrollView(context);
++        LinearLayout list = new LinearLayout(context);
++        list.setOrientation(LinearLayout.VERTICAL);
++        list.setPadding(dp(20), dp(16), dp(20), dp(24));
++        scroll.addView(list);
++
++        LinearLayout header = new LinearLayout(context);
++        header.setOrientation(LinearLayout.HORIZONTAL);
++        header.setGravity(Gravity.CENTER_VERTICAL);
++        header.addView(text("Controller", 26, GOLD, true),
++            new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
++        header.addView(button("Done", v -> showTitle()));
++        list.addView(header);
++
++        list.addView(section("Buttons"));
++        TextView buttonsHint = text("Tap a button to choose what it does. The d-pad and left stick walk.", 14, DIM,
++            false);
++        buttonsHint.setPadding(0, 0, 0, dp(8));
++        list.addView(buttonsHint);
++        for (int i = 0; i < ControllerSettings.BUTTONS.length; i++) {
++            list.addView(buttonRow(i));
++        }
++
++        list.addView(section("Sticks"));
++        list.addView(slider("Look speed (right stick)", ControllerSettings.lookSpeed(context), 0.25f, 3.0f, 0.05f,
++            value -> String.format(Locale.US, "%.2f×", value),
++            value -> ControllerSettings.setNumber(context, "look_speed", value)));
++        list.addView(slider("Look dead zone", ControllerSettings.lookDeadZone(context), 0.0f, 0.6f, 0.01f,
++            value -> Math.round(value * 100) + "%",
++            value -> ControllerSettings.setNumber(context, "look_dead_zone", value)));
++        list.addView(slider("Walk dead zone (left stick)", ControllerSettings.moveDeadZone(context), 0.05f, 0.8f,
++            0.01f, value -> Math.round(value * 100) + "%",
++            value -> ControllerSettings.setNumber(context, "move_dead_zone", value)));
++
++        Switch invert = new Switch(context);
++        invert.setText("Invert looking up and down");
++        invert.setTextColor(TEXT);
++        invert.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
++        invert.setTypeface(Typeface.SERIF);
++        invert.setChecked(ControllerSettings.invertLook(context));
++        invert.setPadding(0, dp(12), 0, dp(12));
++        invert.setOnCheckedChangeListener((view, checked) -> ControllerSettings.setInvertLook(context, checked));
++        list.addView(invert);
++
++        LinearLayout resetRow = new LinearLayout(context);
++        resetRow.setGravity(Gravity.CENTER);
++        resetRow.setPadding(0, dp(20), 0, 0);
++        resetRow.addView(button("Reset to defaults", v -> {
++            ControllerSettings.reset(context);
++            removeView(settingsView);
++            settingsView = null;
++            showSettings();
++        }));
++        list.addView(resetRow);
++        return scroll;
++    }
++
++    private TextView section(String title) {
++        TextView view = text(title, 20, GOLD, true);
++        view.setPadding(0, dp(20), 0, dp(6));
++        return view;
++    }
++
++    private View buttonRow(int index) {
++        Context context = getContext();
++        LinearLayout block = new LinearLayout(context);
++        block.setOrientation(LinearLayout.VERTICAL);
++
++        LinearLayout row = new LinearLayout(context);
++        row.setOrientation(LinearLayout.HORIZONTAL);
++        row.setGravity(Gravity.CENTER_VERTICAL);
++        row.setBackground(rounded(PANEL, LINE));
++        row.setPadding(dp(16), dp(12), dp(16), dp(12));
++        TextView label = text(ControllerSettings.BUTTON_LABELS[index], 17, TEXT, true);
++        row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
++        TextView action = text(ControllerSettings.actionLabel(ControllerSettings.button(context, index)), 17, GOLD,
++            false);
++        row.addView(action);
++        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
++            LinearLayout.LayoutParams.WRAP_CONTENT);
++        rowParams.topMargin = dp(6);
++        block.addView(row, rowParams);
++
++        GridLayout chooser = new GridLayout(context);
++        chooser.setColumnCount(3);
++        chooser.setVisibility(GONE);
++        chooser.setPadding(0, dp(6), 0, dp(6));
++        for (int i = 0; i < ControllerSettings.ACTIONS.length; i++) {
++            final String actionName = ControllerSettings.ACTIONS[i];
++            TextView chip = text(ControllerSettings.ACTION_LABELS[i], 15, TEXT, false);
++            chip.setGravity(Gravity.CENTER);
++            chip.setPadding(dp(8), dp(10), dp(8), dp(10));
++            boolean selected = actionName.equals(ControllerSettings.button(context, index));
++            chip.setBackground(rounded(selected ? Color.rgb(74, 58, 34) : PANEL, selected ? GOLD : LINE));
++            GridLayout.LayoutParams chipParams = new GridLayout.LayoutParams(
++                GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f));
++            chipParams.width = 0;
++            chipParams.setMargins(dp(3), dp(3), dp(3), dp(3));
++            chip.setOnClickListener(v -> {
++                ControllerSettings.setButton(context, index, actionName);
++                // Rebuilt so the choice shows as selected next time.
++                LinearLayout parent = (LinearLayout) block.getParent();
++                int position = parent.indexOfChild(block);
++                parent.removeViewAt(position);
++                parent.addView(buttonRow(index), position);
++            });
++            chooser.addView(chip, chipParams);
++        }
++        block.addView(chooser, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
++            LinearLayout.LayoutParams.WRAP_CONTENT));
++
++        row.setOnClickListener(v -> chooser.setVisibility(chooser.getVisibility() == VISIBLE ? GONE : VISIBLE));
++        return block;
++    }
++
++    private interface ValueText {
++        String text(float value);
++    }
++
++    private interface ValueChanged {
++        void changed(float value);
++    }
++
++    private View slider(String title, float value, float minimum, float maximum, float step, ValueText format,
++            ValueChanged changed) {
++        Context context = getContext();
++        LinearLayout block = new LinearLayout(context);
++        block.setOrientation(LinearLayout.VERTICAL);
++        block.setPadding(0, dp(10), 0, dp(4));
++
++        LinearLayout labels = new LinearLayout(context);
++        labels.setOrientation(LinearLayout.HORIZONTAL);
++        labels.addView(text(title, 17, TEXT, false),
++            new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
++        TextView shown = text(format.text(value), 17, GOLD, true);
++        labels.addView(shown);
++        block.addView(labels);
++
++        SeekBar bar = new SeekBar(context);
++        final int steps = Math.round((maximum - minimum) / step);
++        bar.setMax(steps);
++        bar.setProgress(Math.round((Math.max(minimum, Math.min(maximum, value)) - minimum) / step));
++        bar.setPadding(dp(8), dp(12), dp(8), dp(12));
++        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
++            @Override
++            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
++                float current = minimum + progress * step;
++                shown.setText(format.text(current));
++                if (fromUser) {
++                    changed.changed(current);
++                }
++            }
++
++            @Override
++            public void onStartTrackingTouch(SeekBar seekBar) {
++            }
++
++            @Override
++            public void onStopTrackingTouch(SeekBar seekBar) {
++            }
++        });
++        block.addView(bar);
++        return block;
++    }
++}
 diff --git a/android/app/src/main/java/org/openyamm/android/companion/SecondScreenNative.java b/android/app/src/main/java/org/openyamm/android/companion/SecondScreenNative.java
 new file mode 100644
-index 000000000..a397125f1
+index 000000000..e5614b801
 --- /dev/null
 +++ b/android/app/src/main/java/org/openyamm/android/companion/SecondScreenNative.java
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,65 @@
 +package org.openyamm.android.companion;
 +
 +import android.view.Surface;
@@ -677,6 +1166,27 @@ index 000000000..a397125f1
 +
 +    /** A touch at 0-1 coordinates of the surface. */
 +    static native void nativeTouch(int action, long fingerId, float x, float y);
++
++    /** True while the second screen shows the game's Journal or Character screen (not in menus or loading). */
++    static native boolean nativeGameScreensShown();
++
++    /** The controller settings as "name=value" lines (ControllerSettings). */
++    static native void nativeSetControllerConfig(String config);
++
++    static boolean gameScreensShown() {
++        try {
++            return nativeGameScreensShown();
++        } catch (UnsatisfiedLinkError e) {
++            return false;
++        }
++    }
++
++    static void setControllerConfig(String config) {
++        try {
++            nativeSetControllerConfig(config);
++        } catch (UnsatisfiedLinkError ignored) {
++        }
++    }
 +
 +    static void surfaceChanged(Surface surface, int width, int height) {
 +        try {
@@ -761,7 +1271,7 @@ index f1b4fc9d0..46455e165 100644
      m_frame.rightMouseButton = buildButtonState(rightMouseButtonHeld, m_previousRightMouseButtonHeld);
      m_frame.middleMouseButton = buildButtonState(middleMouseButtonHeld, m_previousMiddleMouseButtonHeld);
 diff --git a/game/app/GameSession.cpp b/game/app/GameSession.cpp
-index 17791b353..8228b8603 100644
+index 17791b353..37c4751f7 100644
 --- a/game/app/GameSession.cpp
 +++ b/game/app/GameSession.cpp
 @@ -1,4 +1,5 @@
@@ -804,7 +1314,7 @@ index 17791b353..8228b8603 100644
          return;
      }
  
-+    SecondScreen::noteGameplayFrame();
++    SecondScreen::noteGameplayFrame(m_gameplayScreenRuntime);
 +
      // A cinematic hides the gameplay HUD: its bars, fade and subtitle only.
      if (m_cinematicRuntime.takesOverView())
@@ -832,10 +1342,10 @@ index e17dbf855..f8414017a 100644
      // Hands the guests' places to the world and advances their parties' recovery and timed states.
 diff --git a/game/companion/ControllerInput.cpp b/game/companion/ControllerInput.cpp
 new file mode 100644
-index 000000000..f5cf695bf
+index 000000000..a89bc1d8c
 --- /dev/null
 +++ b/game/companion/ControllerInput.cpp
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,451 @@
 +#include "game/companion/ControllerInput.h"
 +
 +#include "game/app/GameSettings.h"
@@ -846,43 +1356,206 @@ index 000000000..f5cf695bf
 +#include <algorithm>
 +#include <cmath>
 +#include <cstdint>
++#include <cstdlib>
++#include <mutex>
 +#include <optional>
++#include <sstream>
++#include <string_view>
 +
 +namespace OpenYAMM::Game
 +{
 +namespace
 +{
-+constexpr float StickDeadZone = 0.3f;
-+constexpr float LookDeadZone = 0.15f;
 +constexpr float TriggerThreshold = 0.5f;
-+// Look speed at full right-stick tilt, in the mouse-look's units (pixels of mouse movement) per second.
++// Look speed at full right-stick tilt and look_speed 1, in the mouse look's units (pixels of mouse movement) a second.
 +constexpr float LookUnitsPerSecond = 900.0f;
 +constexpr uint64_t ReconnectIntervalNanoseconds = 1000000000ull;
 +
-+struct ButtonAction
++// What a button does: one of the game's actions, a key (the menu's Escape), or nothing.
++struct Binding
 +{
-+    SDL_GamepadButton button;
 +    std::optional<KeyboardAction> action;
-+    // A key pressed with the action (or instead of one).
-+    SDL_Scancode extraKey = SDL_SCANCODE_UNKNOWN;
++    SDL_Scancode key = SDL_SCANCODE_UNKNOWN;
 +};
 +
-+constexpr ButtonAction ButtonActions[] = {
-+    {SDL_GAMEPAD_BUTTON_SOUTH, KeyboardAction::Trigger},
-+    {SDL_GAMEPAD_BUTTON_EAST, KeyboardAction::Attack},
-+    {SDL_GAMEPAD_BUTTON_WEST, KeyboardAction::CastReady},
-+    {SDL_GAMEPAD_BUTTON_NORTH, KeyboardAction::Cast},
-+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, KeyboardAction::CharCycle},
-+    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, KeyboardAction::Combat},
-+    {SDL_GAMEPAD_BUTTON_BACK, KeyboardAction::MapBook},
-+    {SDL_GAMEPAD_BUTTON_START, std::nullopt, SDL_SCANCODE_ESCAPE},
-+    {SDL_GAMEPAD_BUTTON_LEFT_STICK, KeyboardAction::AlwaysRun},
-+    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, KeyboardAction::CenterView},
-+    {SDL_GAMEPAD_BUTTON_DPAD_UP, KeyboardAction::Forward},
-+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, KeyboardAction::Backward},
-+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, KeyboardAction::Left},
-+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, KeyboardAction::Right},
++struct NamedBinding
++{
++    std::string_view name;
++    Binding binding;
 +};
++
++// The names the settings use (keep in step with ControllerSettingsView.java).
++const NamedBinding NamedBindings[] = {
++    {"none", {}},
++    {"menu", {std::nullopt, SDL_SCANCODE_ESCAPE}},
++    {"trigger", {KeyboardAction::Trigger}},
++    {"attack", {KeyboardAction::Attack}},
++    {"cast_ready", {KeyboardAction::CastReady}},
++    {"cast", {KeyboardAction::Cast}},
++    {"char_cycle", {KeyboardAction::CharCycle}},
++    {"combat", {KeyboardAction::Combat}},
++    {"journal", {KeyboardAction::MapBook}},
++    {"quest_book", {KeyboardAction::QuestBook}},
++    {"inventory", {KeyboardAction::Inventory}},
++    {"rest", {KeyboardAction::Rest}},
++    {"jump", {KeyboardAction::Jump}},
++    {"always_run", {KeyboardAction::AlwaysRun}},
++    {"center_view", {KeyboardAction::CenterView}},
++    {"look_up", {KeyboardAction::LookUp}},
++    {"look_down", {KeyboardAction::LookDown}},
++    {"fly_up", {KeyboardAction::FlyUp}},
++    {"fly_down", {KeyboardAction::FlyDown}},
++    {"land", {KeyboardAction::Land}},
++    {"use", {KeyboardAction::Use}},
++    {"pass", {KeyboardAction::Pass}},
++    {"yell", {KeyboardAction::Yell}},
++    {"quick_ref", {KeyboardAction::QuickRef}},
++    {"history", {KeyboardAction::History}},
++    {"auto_walk", {KeyboardAction::AutoWalk}},
++    {"quick_save", {KeyboardAction::QuickSave}},
++    {"quick_load", {KeyboardAction::QuickLoad}},
++    {"double_speed", {KeyboardAction::DoubleSpeed}},
++    {"gather_loot", {KeyboardAction::GatherLoot}},
++    {"workbench", {KeyboardAction::OpenWorkbench}},
++};
++
++enum ButtonSlot : size_t
++{
++    South,
++    East,
++    West,
++    North,
++    L1,
++    R1,
++    L2,
++    R2,
++    Select,
++    Start,
++    L3,
++    R3,
++    ButtonSlotCount
++};
++
++constexpr std::string_view ButtonSlotNames[ButtonSlotCount] = {
++    "south", "east", "west", "north", "l1", "r1", "l2", "r2", "select", "start", "l3", "r3"};
++
++std::optional<Binding> findBinding(std::string_view name)
++{
++    for (const NamedBinding &named : NamedBindings)
++    {
++        if (named.name == name)
++        {
++            return named.binding;
++        }
++    }
++
++    return std::nullopt;
++}
++
++struct Config
++{
++    std::array<Binding, ButtonSlotCount> buttons = {};
++    float lookSpeed = 1.0f;
++    float lookDeadZone = 0.15f;
++    float moveDeadZone = 0.3f;
++    bool invertLook = false;
++
++    Config()
++    {
++        buttons[South] = *findBinding("trigger");
++        buttons[East] = *findBinding("attack");
++        buttons[West] = *findBinding("cast_ready");
++        buttons[North] = *findBinding("cast");
++        buttons[L1] = *findBinding("char_cycle");
++        buttons[R1] = *findBinding("combat");
++        buttons[L2] = *findBinding("rest");
++        buttons[R2] = *findBinding("jump");
++        buttons[Select] = *findBinding("journal");
++        buttons[Start] = *findBinding("menu");
++        buttons[L3] = *findBinding("always_run");
++        buttons[R3] = *findBinding("center_view");
++    }
++};
++
++Config parseConfig(const std::string &text)
++{
++    Config config;
++    std::istringstream lines(text);
++    std::string line;
++
++    while (std::getline(lines, line))
++    {
++        const size_t equals = line.find('=');
++
++        if (equals == std::string::npos)
++        {
++            continue;
++        }
++
++        const std::string name = line.substr(0, equals);
++        std::string value = line.substr(equals + 1);
++
++        while (!value.empty() && (value.back() == '\r' || value.back() == ' '))
++        {
++            value.pop_back();
++        }
++
++        bool matched = false;
++
++        for (size_t slot = 0; slot < ButtonSlotCount; ++slot)
++        {
++            if (name == ButtonSlotNames[slot])
++            {
++                if (const std::optional<Binding> binding = findBinding(value))
++                {
++                    config.buttons[slot] = *binding;
++                }
++
++                matched = true;
++                break;
++            }
++        }
++
++        if (matched)
++        {
++            continue;
++        }
++
++        const float number = std::strtof(value.c_str(), nullptr);
++
++        if (name == "look_speed")
++        {
++            config.lookSpeed = std::clamp(number, 0.25f, 3.0f);
++        }
++        else if (name == "look_dead_zone")
++        {
++            config.lookDeadZone = std::clamp(number, 0.0f, 0.6f);
++        }
++        else if (name == "move_dead_zone")
++        {
++            config.moveDeadZone = std::clamp(number, 0.05f, 0.8f);
++        }
++        else if (name == "invert_look")
++        {
++            config.invertLook = value == "1" || value == "true";
++        }
++    }
++
++    return config;
++}
++
++struct PendingConfig
++{
++    std::mutex mutex;
++    Config config;
++    uint64_t revision = 0;
++};
++
++PendingConfig &pendingConfig()
++{
++    static PendingConfig pending;
++    return pending;
++}
 +
 +struct ControllerState
 +{
@@ -893,6 +1566,8 @@ index 000000000..f5cf695bf
 +    uint64_t lastApply = 0;
 +    std::array<bool, SDL_SCANCODE_COUNT> previousKeys = {};
 +    int suppressDepth = 0;
++    Config config;
++    uint64_t configRevision = 0;
 +};
 +
 +ControllerState &state()
@@ -957,13 +1632,33 @@ index 000000000..f5cf695bf
 +{
 +    const float magnitude = std::abs(value);
 +
-+    if (magnitude <= deadZone)
++    if (magnitude <= deadZone || deadZone >= 1.0f)
 +    {
 +        return 0.0f;
 +    }
 +
 +    const float scaled = (magnitude - deadZone) / (1.0f - deadZone);
 +    return std::copysign(scaled * scaled, value);
++}
++
++bool slotHeld(SDL_Gamepad *pGamepad, size_t slot)
++{
++    switch (slot)
++    {
++    case South: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_SOUTH);
++    case East: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_EAST);
++    case West: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_WEST);
++    case North: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_NORTH);
++    case L1: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
++    case R1: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
++    case L2: return axis(pGamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TriggerThreshold;
++    case R2: return axis(pGamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TriggerThreshold;
++    case Select: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_BACK);
++    case Start: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_START);
++    case L3: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_LEFT_STICK);
++    case R3: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
++    default: return false;
++    }
 +}
 +}
 +
@@ -975,6 +1670,15 @@ index 000000000..f5cf695bf
 +ControllerInput::Suppress::~Suppress()
 +{
 +    --state().suppressDepth;
++}
++
++void ControllerInput::setConfig(const std::string &text)
++{
++    Config config = parseConfig(text);
++    PendingConfig &pending = pendingConfig();
++    std::lock_guard<std::mutex> lock(pending.mutex);
++    pending.config = config;
++    ++pending.revision;
 +}
 +
 +void ControllerInput::apply(
@@ -990,6 +1694,18 @@ index 000000000..f5cf695bf
 +        return;
 +    }
 +
++    {
++        PendingConfig &pending = pendingConfig();
++        std::lock_guard<std::mutex> lock(pending.mutex);
++
++        if (pending.revision != controller.configRevision)
++        {
++            controller.config = pending.config;
++            controller.configRevision = pending.revision;
++        }
++    }
++
++    const Config &config = controller.config;
 +    const uint64_t now = SDL_GetTicksNS();
 +    const float seconds = controller.lastApply == 0 ? 0.0f
 +        : std::min(0.1f, float(now - controller.lastApply) * 1.0e-9f);
@@ -1000,12 +1716,12 @@ index 000000000..f5cf695bf
 +    {
 +        SDL_Gamepad *pGamepad = controller.pGamepad;
 +        const auto press =
-+            [&settings, &actionHeld, &keys](std::optional<KeyboardAction> action, SDL_Scancode extraKey)
++            [&settings, &actionHeld, &keys](const Binding &binding)
 +            {
-+                if (action)
++                if (binding.action)
 +                {
-+                    actionHeld[keyboardActionIndex(*action)] = true;
-+                    const SDL_Scancode scancode = settings.keyboard.keyboardBinding(*action);
++                    actionHeld[keyboardActionIndex(*binding.action)] = true;
++                    const SDL_Scancode scancode = settings.keyboard.keyboardBinding(*binding.action);
 +
 +                    if (scancode > SDL_SCANCODE_UNKNOWN && scancode < SDL_SCANCODE_COUNT)
 +                    {
@@ -1013,57 +1729,54 @@ index 000000000..f5cf695bf
 +                    }
 +                }
 +
-+                if (extraKey > SDL_SCANCODE_UNKNOWN && extraKey < SDL_SCANCODE_COUNT)
++                if (binding.key > SDL_SCANCODE_UNKNOWN && binding.key < SDL_SCANCODE_COUNT)
 +                {
-+                    keys[extraKey] = true;
++                    keys[binding.key] = true;
 +                }
 +            };
-+
-+        for (const ButtonAction &mapping : ButtonActions)
-+        {
-+            if (SDL_GetGamepadButton(pGamepad, mapping.button))
++        const auto pressAction =
++            [&press](KeyboardAction action)
 +            {
-+                press(mapping.action, mapping.extraKey);
++                press(Binding{action});
++            };
++
++        for (size_t slot = 0; slot < ButtonSlotCount; ++slot)
++        {
++            if (slotHeld(pGamepad, slot))
++            {
++                press(config.buttons[slot]);
 +            }
 +        }
 +
-+        if (axis(pGamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TriggerThreshold)
-+        {
-+            press(KeyboardAction::Rest, SDL_SCANCODE_UNKNOWN);
-+        }
-+
-+        if (axis(pGamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TriggerThreshold)
-+        {
-+            press(KeyboardAction::Jump, SDL_SCANCODE_UNKNOWN);
-+        }
-+
-+        // The left stick walks like the d-pad (forward, back, and the side keys).
++        // The d-pad and the left stick walk (forward, back, and the side keys).
 +        const float moveX = axis(pGamepad, SDL_GAMEPAD_AXIS_LEFTX);
 +        const float moveY = axis(pGamepad, SDL_GAMEPAD_AXIS_LEFTY);
 +
-+        if (moveY < -StickDeadZone)
++        if (SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_UP) || moveY < -config.moveDeadZone)
 +        {
-+            press(KeyboardAction::Forward, SDL_SCANCODE_UNKNOWN);
++            pressAction(KeyboardAction::Forward);
 +        }
-+        else if (moveY > StickDeadZone)
++        else if (SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN) || moveY > config.moveDeadZone)
 +        {
-+            press(KeyboardAction::Backward, SDL_SCANCODE_UNKNOWN);
++            pressAction(KeyboardAction::Backward);
 +        }
 +
-+        if (moveX < -StickDeadZone)
++        if (SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT) || moveX < -config.moveDeadZone)
 +        {
-+            press(KeyboardAction::Left, SDL_SCANCODE_UNKNOWN);
++            pressAction(KeyboardAction::Left);
 +        }
-+        else if (moveX > StickDeadZone)
++        else if (SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || moveX > config.moveDeadZone)
 +        {
-+            press(KeyboardAction::Right, SDL_SCANCODE_UNKNOWN);
++            pressAction(KeyboardAction::Right);
 +        }
 +
 +        // The right stick looks around through the mouse look, as a touch drag does.
-+        const float lookX = shaped(axis(pGamepad, SDL_GAMEPAD_AXIS_RIGHTX), LookDeadZone);
-+        const float lookY = shaped(axis(pGamepad, SDL_GAMEPAD_AXIS_RIGHTY), LookDeadZone);
-+        frame.relativeMouseX += lookX * LookUnitsPerSecond * seconds;
-+        frame.relativeMouseY += (settings.invertMouseY ? -lookY : lookY) * LookUnitsPerSecond * seconds;
++        const float lookX = shaped(axis(pGamepad, SDL_GAMEPAD_AXIS_RIGHTX), config.lookDeadZone);
++        const float lookY = shaped(axis(pGamepad, SDL_GAMEPAD_AXIS_RIGHTY), config.lookDeadZone);
++        const bool invert = settings.invertMouseY != config.invertLook;
++        const float speed = LookUnitsPerSecond * config.lookSpeed * seconds;
++        frame.relativeMouseX += lookX * speed;
++        frame.relativeMouseY += (invert ? -lookY : lookY) * speed;
 +    }
 +
 +    for (size_t scancode = 0; scancode < keys.size(); ++scancode)
@@ -1086,19 +1799,23 @@ index 000000000..f5cf695bf
 +}
 diff --git a/game/companion/ControllerInput.h b/game/companion/ControllerInput.h
 new file mode 100644
-index 000000000..615617754
+index 000000000..6b4c351d6
 --- /dev/null
 +++ b/game/companion/ControllerInput.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,54 @@
 +#pragma once
 +
 +#include "game/app/KeyboardBindings.h"
 +
 +#include <array>
++#include <string>
 +
 +// OpenYAMM DualS: a game controller, such as the AYN Thor's built-in buttons and sticks, plays the game without a key
 +// mapper. Its buttons press the game's own actions (and the keys bound to them, so everything that reads keys sees
 +// them); the left stick and the d-pad walk, the right stick looks around.
++//
++// The buttons' actions, the look speed and the dead zones are the player's to set (the second screen's Controller
++// settings, CompanionSecondScreen.java), as text lines "name=value" (setConfig). The defaults:
 +//
 +//   Bottom button (Thor B, Xbox A)    Trigger: talk, open, pick up (Space)
 +//   Right button  (Thor A, Xbox B)    Attack
@@ -1122,6 +1839,13 @@ index 000000000..615617754
 +    GameplayInputFrame &frame,
 +    bool blockGameplayInput);
 +
++// The player's settings, from any thread. Lines "name=value":
++//   south, east, west, north, l1, r1, l2, r2, select, start, l3, r3 = an action name (see ControllerInput.cpp),
++//       "menu" (Escape) or "none"
++//   look_speed (0.25-3), look_dead_zone (0-0.6), move_dead_zone (0.05-0.8), invert_look (0 or 1)
++// Anything missing keeps its default.
++void setConfig(const std::string &text);
++
 +// While it lives, apply() leaves frames alone: the second screen's own touch input must not take the controller.
 +class Suppress
 +{
@@ -1135,10 +1859,10 @@ index 000000000..615617754
 +}
 diff --git a/game/companion/SecondScreen.cpp b/game/companion/SecondScreen.cpp
 new file mode 100644
-index 000000000..7b8b53f40
+index 000000000..71f4ae21c
 --- /dev/null
 +++ b/game/companion/SecondScreen.cpp
-@@ -0,0 +1,619 @@
+@@ -0,0 +1,633 @@
 +#include "game/companion/SecondScreen.h"
 +
 +#include "game/app/GameInputSystem.h"
@@ -1168,6 +1892,7 @@ index 000000000..7b8b53f40
 +#include <bgfx/bgfx.h>
 +
 +#include <algorithm>
++#include <atomic>
 +#include <chrono>
 +#include <condition_variable>
 +#include <deque>
@@ -1251,6 +1976,10 @@ index 000000000..7b8b53f40
 +    std::optional<size_t> characterMember;
 +    std::string forwardedStatus;
 +};
++
++// When the second screen last drew the game's screens (SDL_GetTicksNS), for gameScreensShown().
++std::atomic<uint64_t> g_lastScreensDrawnNanoseconds{0};
++constexpr uint64_t ScreensShownNanoseconds = 400'000'000;
 +
 +PlatformState &platform()
 +{
@@ -1669,9 +2398,22 @@ index 000000000..7b8b53f40
 +    return screen().activeHudView;
 +}
 +
-+void SecondScreen::noteGameplayFrame()
++void SecondScreen::noteGameplayFrame(GameplayScreenRuntime &context)
 +{
-+    screen().gameplayThisFrame = true;
++    ScreenState &state = screen();
++    state.gameplayThisFrame = true;
++
++    // Only with a display to show them on.
++    if (bgfx::isValid(state.frameBuffer) && context.partyReadOnly() != nullptr)
++    {
++        takeOverScreensOpenedInPlay(state, context);
++    }
++}
++
++bool SecondScreen::gameScreensShown()
++{
++    const uint64_t last = g_lastScreensDrawnNanoseconds.load();
++    return last != 0 && SDL_GetTicksNS() - last < ScreensShownNanoseconds;
 +}
 +
 +void SecondScreen::renderFrame(GameSession &session, const GameSettings &settings, float deltaSeconds)
@@ -1684,11 +2426,6 @@ index 000000000..7b8b53f40
 +    if (!bgfx::isValid(state.frameBuffer))
 +    {
 +        return;
-+    }
-+
-+    if (gameplay && session.gameplayUiRuntime().hasHudRenderResources())
-+    {
-+        takeOverScreensOpenedInPlay(state, session.gameplayScreenRuntime());
 +    }
 +
 +    state.pendingDeltaSeconds += std::max(0.0f, deltaSeconds);
@@ -1712,6 +2449,7 @@ index 000000000..7b8b53f40
 +    if (gameplay)
 +    {
 +        runScreens(state, session, settings, elapsedSeconds);
++        g_lastScreensDrawnNanoseconds.store(now);
 +    }
 +}
 +
@@ -1760,10 +2498,10 @@ index 000000000..7b8b53f40
 +}
 diff --git a/game/companion/SecondScreen.h b/game/companion/SecondScreen.h
 new file mode 100644
-index 000000000..5b8d2f52b
+index 000000000..08d2d6c9d
 --- /dev/null
 +++ b/game/companion/SecondScreen.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,45 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -1781,6 +2519,7 @@ index 000000000..5b8d2f52b
 +namespace OpenYAMM::Game
 +{
 +class GameSession;
++class GameplayScreenRuntime;
 +struct GameSettings;
 +
 +namespace SecondScreen
@@ -1788,8 +2527,13 @@ index 000000000..5b8d2f52b
 +// The bgfx view the HUD draws to now: the main HUD view, or the second screen's while it is drawn.
 +uint16_t activeHudViewId();
 +
-+// Gameplay drew this frame (GameSession::renderGameplayUi): the second screen may show its screens.
-+void noteGameplayFrame();
++// Gameplay is about to draw this frame (GameSession::renderGameplayUi, after input, before the HUD and screens): the
++// second screen may show its screens, and takes the Journal or Character screen just opened in play before the main
++// screen draws it.
++void noteGameplayFrame(GameplayScreenRuntime &context);
++
++// From any thread: the second screen shows the game's screens now (false in menus, loading and with no display).
++bool gameScreensShown();
 +
 +// Once a frame, after the main HUD is flushed: services the second display and draws it.
 +void renderFrame(GameSession &session, const GameSettings &settings, float deltaSeconds);

@@ -17,6 +17,7 @@ screens, drawn by the game itself, and you use them by touch while you keep play
   screen's **Exit** button switches it back to the Journal.
 - Opening the Journal or the inventory in play (with its key or button) shows it on the bottom screen instead of
   over the game, so play never stops for it.
+- Outside play (menus, loading) the bottom screen shows the title card and the controller settings.
 
 Everything goes through the game's own rules, exactly as on its normal screens. Messages from the bottom screen
 ("Pack is Full!") show in the game's status bar up top. Your controller keeps controlling the game while you use the
@@ -40,8 +41,10 @@ OpenYAMM, or buttons press twice):
 | Select / Start | Journal (on the bottom screen) / Menu |
 | L3 / R3 | Always run / Centre the view |
 
-The buttons press the game's own actions, so changing an action's key in the game's controls settings keeps the
-button working.
+**Your own layout:** outside play (the main menu, the pause menu) the bottom screen shows the OpenYAMM DualS title
+card with **Controller settings**: tap any button to choose what it does, and set the look speed, both sticks' dead
+zones and inverted looking. Changes work at once and stay on the device. The buttons press the game's own actions,
+so changing an action's key in the game's controls settings keeps the button working.
 
 ## Download
 
