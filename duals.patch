@@ -15672,10 +15672,10 @@ index 38ff5578e..5d095cde6 100644
 +    <string name="app_name">OpenYAMM DualS</string>
  </resources>
 diff --git a/game/CMakeLists.txt b/game/CMakeLists.txt
-index 28787c37a..d8916be48 100644
+index 1c3b743ee..cba33198f 100644
 --- a/game/CMakeLists.txt
 +++ b/game/CMakeLists.txt
-@@ -379,6 +379,8 @@ add_library(openyamm_game STATIC
+@@ -381,6 +381,8 @@ add_library(openyamm_game STATIC
      ui/GameplayBattleOrders.cpp
      ui/GameplayCraftingBenchRenderer.cpp
      ui/GameplayCraftingBenchView.cpp
@@ -15685,7 +15685,7 @@ index 28787c37a..d8916be48 100644
      ui/GameplayJournalProgress.cpp
      ui/GameplayJournalTrainers.cpp
 diff --git a/game/app/GameApplication.cpp b/game/app/GameApplication.cpp
-index e578b5f13..09830fcb8 100644
+index eed148f59..9edbee02e 100644
 --- a/game/app/GameApplication.cpp
 +++ b/game/app/GameApplication.cpp
 @@ -1,4 +1,5 @@
@@ -15694,7 +15694,7 @@ index e578b5f13..09830fcb8 100644
  
  #include "game/coop/CoopBodies.h"
  #include "game/coop/CoopLobbyBrowser.h"
-@@ -3011,6 +3012,7 @@ GameApplication::GameApplication(const Engine::ApplicationConfig &config)
+@@ -3022,6 +3023,7 @@ GameApplication::GameApplication(const Engine::ApplicationConfig &config)
                renderFrame(width, height, mouseWheelDelta, deltaSeconds);
                // The frame's HUD is drawn here, once, in the order it was submitted (devdocs/HUD_RENDERING.md).
                m_gameSession.gameplayUiRuntime().flushHudDrawList();
@@ -15702,7 +15702,7 @@ index e578b5f13..09830fcb8 100644
                drawLoadingOverlay();
                updateScreenshotCaptureFrame();
            },
-@@ -16949,6 +16951,9 @@ void GameApplication::renderFrame(int width, int height, float mouseWheelDelta,
+@@ -17116,6 +17118,9 @@ void GameApplication::renderFrame(int width, int height, float mouseWheelDelta,
      {
          const uint64_t gameplayUpdateBeginTickCount = collectFrameDiagnostics ? SDL_GetTicksNS() : 0;
          m_gameSession.updateGameplay(m_gameInputSystem.frame(), scaledGameplayDeltaSeconds, collectFrameDiagnostics);
@@ -15733,7 +15733,7 @@ index f1b4fc9d0..46455e165 100644
      m_frame.rightMouseButton = buildButtonState(rightMouseButtonHeld, m_previousRightMouseButtonHeld);
      m_frame.middleMouseButton = buildButtonState(middleMouseButtonHeld, m_previousMiddleMouseButtonHeld);
 diff --git a/game/app/GameSession.cpp b/game/app/GameSession.cpp
-index 17791b353..37c4751f7 100644
+index c212554f8..8e4547e63 100644
 --- a/game/app/GameSession.cpp
 +++ b/game/app/GameSession.cpp
 @@ -1,4 +1,5 @@
@@ -15772,7 +15772,7 @@ index 17791b353..37c4751f7 100644
  void GameSession::setActingGuestPlayer(GuestPlayer *pGuest)
  {
      m_pActingGuestPlayer = pGuest;
-@@ -2855,6 +2871,8 @@ void GameSession::renderGameplayUi(int width, int height)
+@@ -2856,6 +2872,8 @@ void GameSession::renderGameplayUi(int width, int height)
          return;
      }
  
@@ -17095,7 +17095,7 @@ index 000000000..971fbf2c9
 +}
 +}
 diff --git a/game/render/WaterMath.h b/game/render/WaterMath.h
-index 26f141524..51289d886 100644
+index 064218886..6a7009d09 100644
 --- a/game/render/WaterMath.h
 +++ b/game/render/WaterMath.h
 @@ -53,6 +53,8 @@ constexpr uint16_t FirstPersonViewModelView = 251;
@@ -17118,7 +17118,7 @@ index 26f141524..51289d886 100644
          views[count++] = view;
      }
 diff --git a/game/ui/GameplayPartyOverlayRenderer.cpp b/game/ui/GameplayPartyOverlayRenderer.cpp
-index 3b7cfa9a4..b716ba297 100644
+index 20e0c45c9..52e2d09c0 100644
 --- a/game/ui/GameplayPartyOverlayRenderer.cpp
 +++ b/game/ui/GameplayPartyOverlayRenderer.cpp
 @@ -1,4 +1,5 @@
@@ -17127,7 +17127,7 @@ index 3b7cfa9a4..b716ba297 100644
  #include "game/ui/GameplayBattleOrders.h"
  #include "engine/Localization.h"
  #include "engine/Utf8Text.h"
-@@ -71,7 +72,6 @@ namespace OpenYAMM::Game
+@@ -72,7 +73,6 @@ namespace OpenYAMM::Game
  {
  namespace
  {
@@ -17135,7 +17135,7 @@ index 3b7cfa9a4..b716ba297 100644
  constexpr float HudReferenceWidth = 640.0f;
  constexpr float HudReferenceHeight = 480.0f;
  constexpr float MaxUiScale = 8.0f;
-@@ -2971,9 +2971,11 @@ void setupHudProjection(int width, int height)
+@@ -2911,9 +2911,11 @@ void setupHudProjection(int width, int height)
          1000.0f,
          0.0f,
          bgfx::getCaps()->homogeneousDepth);
