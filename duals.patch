@@ -646,10 +646,10 @@ index 000000000..931f7e7b3
 +}
 diff --git a/android/app/src/main/java/org/openyamm/android/companion/ControllerSettings.java b/android/app/src/main/java/org/openyamm/android/companion/ControllerSettings.java
 new file mode 100644
-index 000000000..00302938f
+index 000000000..f0eca0d16
 --- /dev/null
 +++ b/android/app/src/main/java/org/openyamm/android/companion/ControllerSettings.java
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,107 @@
 +package org.openyamm.android.companion;
 +
 +import android.content.Context;
@@ -664,22 +664,25 @@ index 000000000..00302938f
 +
 +    /** Button setting names, their labels (the AYN Thor's), and their defaults. */
 +    static final String[] BUTTONS = {"south", "east", "west", "north", "l1", "r1", "l2", "r2", "select", "start",
-+        "l3", "r3"};
-+    static final String[] BUTTON_LABELS = {"B  (bottom)", "A  (right)", "Y  (left)", "X  (top)", "L1", "R1", "L2",
-+        "R2", "Select", "Start", "L3  (press left stick)", "R3  (press right stick)"};
++        "l3", "r3", "dpad_up", "dpad_down", "dpad_left", "dpad_right"};
++    static final String[] BUTTON_LABELS = {"A  (bottom)", "B  (right)", "X  (left)", "Y  (top)", "L1", "R1", "L2",
++        "R2", "Select", "Start", "L3  (press left stick)", "R3  (press right stick)", "D-pad up", "D-pad down",
++        "D-pad left", "D-pad right"};
 +    static final String[] BUTTON_DEFAULTS = {"trigger", "attack", "cast_ready", "cast", "char_cycle", "combat",
-+        "rest", "jump", "journal", "menu", "always_run", "center_view"};
++        "rest", "jump", "journal", "menu", "always_run", "center_view", "walk_forward", "walk_back", "turn_left",
++        "turn_right"};
 +
 +    /** Every action a button can do, with its label. */
 +    static final String[] ACTIONS = {"trigger", "attack", "cast_ready", "cast", "char_cycle", "combat", "journal",
 +        "quest_book", "inventory", "rest", "jump", "always_run", "auto_walk", "center_view", "look_up", "look_down",
 +        "fly_up", "fly_down", "land", "use", "pass", "yell", "quick_ref", "history", "quick_save", "quick_load",
-+        "double_speed", "gather_loot", "workbench", "back", "menu", "none"};
++        "double_speed", "gather_loot", "workbench", "walk_forward", "walk_back", "turn_left", "turn_right", "back",
++        "menu", "none"};
 +    static final String[] ACTION_LABELS = {"Talk / open / pick up", "Attack", "Cast ready spell", "Spellbook",
 +        "Next party member", "Turn-based combat", "Journal (map)", "Quests", "Inventory", "Rest", "Jump",
 +        "Always run", "Auto walk", "Centre view", "Look up", "Look down", "Fly up", "Fly down", "Land", "Use",
 +        "Pass turn", "Yell", "Quick reference", "History", "Quick save", "Quick load", "Fast mode", "Gather loot",
-+        "Workbench", "Back (close a shop or screen)", "Menu / Back", "Nothing"};
++        "Workbench", "Walk forward", "Walk back", "Turn left", "Turn right", "Back (close a shop or screen)", "Menu / Back", "Nothing"};
 +
 +    static final float LOOK_SPEED_DEFAULT = 1.0f;
 +    static final float LOOK_DEAD_ZONE_DEFAULT = 0.15f;
@@ -15804,10 +15807,10 @@ index e17dbf855..f8414017a 100644
      // Hands the guests' places to the world and advances their parties' recovery and timed states.
 diff --git a/game/companion/ControllerInput.cpp b/game/companion/ControllerInput.cpp
 new file mode 100644
-index 000000000..4f3213c48
+index 000000000..021873c2d
 --- /dev/null
 +++ b/game/companion/ControllerInput.cpp
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,495 @@
 +#include "game/companion/ControllerInput.h"
 +
 +#include "game/app/GameSettings.h"
@@ -15883,6 +15886,10 @@ index 000000000..4f3213c48
 +    {"double_speed", {KeyboardAction::DoubleSpeed}},
 +    {"gather_loot", {KeyboardAction::GatherLoot}},
 +    {"workbench", {KeyboardAction::OpenWorkbench}},
++    {"walk_forward", {KeyboardAction::Forward}},
++    {"walk_back", {KeyboardAction::Backward}},
++    {"turn_left", {KeyboardAction::Left}},
++    {"turn_right", {KeyboardAction::Right}},
 +};
 +
 +enum ButtonSlot : size_t
@@ -15899,11 +15906,16 @@ index 000000000..4f3213c48
 +    Start,
 +    L3,
 +    R3,
++    DpadUp,
++    DpadDown,
++    DpadLeft,
++    DpadRight,
 +    ButtonSlotCount
 +};
 +
 +constexpr std::string_view ButtonSlotNames[ButtonSlotCount] = {
-+    "south", "east", "west", "north", "l1", "r1", "l2", "r2", "select", "start", "l3", "r3"};
++    "south", "east", "west", "north", "l1", "r1", "l2", "r2", "select", "start", "l3", "r3",
++    "dpad_up", "dpad_down", "dpad_left", "dpad_right"};
 +
 +std::optional<Binding> findBinding(std::string_view name)
 +{
@@ -15938,6 +15950,10 @@ index 000000000..4f3213c48
 +        buttons[R2] = *findBinding("jump");
 +        buttons[Select] = *findBinding("journal");
 +        buttons[Start] = *findBinding("menu");
++        buttons[DpadUp] = *findBinding("walk_forward");
++        buttons[DpadDown] = *findBinding("walk_back");
++        buttons[DpadLeft] = *findBinding("turn_left");
++        buttons[DpadRight] = *findBinding("turn_right");
 +        buttons[L3] = *findBinding("always_run");
 +        buttons[R3] = *findBinding("center_view");
 +    }
@@ -16134,6 +16150,10 @@ index 000000000..4f3213c48
 +    case Start: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_START);
 +    case L3: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_LEFT_STICK);
 +    case R3: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
++    case DpadUp: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_UP);
++    case DpadDown: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
++    case DpadLeft: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
++    case DpadRight: return SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
 +    default: return false;
 +    }
 +}
@@ -16237,24 +16257,24 @@ index 000000000..4f3213c48
 +            }
 +        }
 +
-+        // The d-pad and the left stick walk (forward, back, and the side keys).
++        // The left stick walks (forward, back, and the side keys); the d-pad is a set of buttons like the others.
 +        const float moveX = axis(pGamepad, SDL_GAMEPAD_AXIS_LEFTX);
 +        const float moveY = axis(pGamepad, SDL_GAMEPAD_AXIS_LEFTY);
 +
-+        if (SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_UP) || moveY < -config.moveDeadZone)
++        if (moveY < -config.moveDeadZone)
 +        {
 +            pressAction(KeyboardAction::Forward);
 +        }
-+        else if (SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN) || moveY > config.moveDeadZone)
++        else if (moveY > config.moveDeadZone)
 +        {
 +            pressAction(KeyboardAction::Backward);
 +        }
 +
-+        if (SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT) || moveX < -config.moveDeadZone)
++        if (moveX < -config.moveDeadZone)
 +        {
 +            pressAction(KeyboardAction::Left);
 +        }
-+        else if (SDL_GetGamepadButton(pGamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || moveX > config.moveDeadZone)
++        else if (moveX > config.moveDeadZone)
 +        {
 +            pressAction(KeyboardAction::Right);
 +        }
@@ -16288,10 +16308,10 @@ index 000000000..4f3213c48
 +}
 diff --git a/game/companion/ControllerInput.h b/game/companion/ControllerInput.h
 new file mode 100644
-index 000000000..c053426b9
+index 000000000..ae547331e
 --- /dev/null
 +++ b/game/companion/ControllerInput.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,60 @@
 +#pragma once
 +
 +#include "game/app/KeyboardBindings.h"
@@ -16301,19 +16321,20 @@ index 000000000..c053426b9
 +
 +// OpenYAMM DualS: a game controller, such as the AYN Thor's built-in buttons and sticks, plays the game without a key
 +// mapper. Its buttons press the game's own actions (and the keys bound to them, so everything that reads keys sees
-+// them); the left stick and the d-pad walk, the right stick looks around.
++// them); the left stick walks, the right stick looks around, and the d-pad walks too unless the player changes it.
 +//
 +// The buttons' actions, the look speed and the dead zones are the player's to set (the second screen's Controller
 +// settings, CompanionSecondScreen.java), as text lines "name=value" (setConfig). The defaults:
 +//
-+//   Bottom button (Thor B, Xbox A)    Trigger: talk, open, pick up (Space)
-+//   Right button  (Thor A, Xbox B)    Attack
-+//   Left button   (Thor Y, Xbox X)    Cast the ready spell
-+//   Top button    (Thor X, Xbox Y)    Spellbook
++//   Bottom button (A)                 Trigger: talk, open, pick up (Space)
++//   Right button  (B)                 Attack
++//   Left button   (X)                 Cast the ready spell
++//   Top button    (Y)                 Spellbook
 +//   L1 / R1                           Next party member / Turn-based combat
 +//   L2 / R2                           Rest / Jump
 +//   Select / Start                    Journal / Menu (Escape)
 +//   L3 / R3                           Always run / Centre the view
++//   D-pad                             Walk forward / back, turn left / right
 +namespace OpenYAMM::Game
 +{
 +struct GameSettings;
@@ -16329,7 +16350,8 @@ index 000000000..c053426b9
 +    bool blockGameplayInput);
 +
 +// The player's settings, from any thread. Lines "name=value":
-+//   south, east, west, north, l1, r1, l2, r2, select, start, l3, r3 = an action name (see ControllerInput.cpp),
++//   south, east, west, north, l1, r1, l2, r2, select, start, l3, r3, dpad_up, dpad_down, dpad_left, dpad_right
++//       = an action name (see ControllerInput.cpp),
 +//       "menu" (Escape), "back" (Escape only while something is open) or "none"
 +//   look_speed (0.25-3), look_dead_zone (0-0.6), move_dead_zone (0.05-0.8), invert_look (0 or 1)
 +// Anything missing keeps its default.

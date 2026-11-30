@@ -32,19 +32,20 @@ OpenYAMM, or buttons press twice):
 
 | Button | Does |
 |---|---|
-| Left stick / d-pad | Walk |
+| Left stick | Walk |
+| D-pad | Walk forward / back, turn left / right |
 | Right stick | Look around |
-| B (bottom) | Talk, open, pick up (Trigger) |
-| A (right) | Attack |
-| Y (left) | Cast the ready spell |
-| X (top) | Spellbook |
+| A (bottom) | Talk, open, pick up (Trigger) |
+| B (right) | Attack |
+| X (left) | Cast the ready spell |
+| Y (top) | Spellbook |
 | L1 / R1 | Next party member / Turn-based combat |
 | L2 / R2 | Rest / Jump |
 | Select / Start | Journal (on the bottom screen) / Menu, and Back out of shops, talks and screens |
 | L3 / R3 | Always run / Centre the view |
 
 **Your own layout:** outside play (the main menu, the pause menu) the bottom screen shows the OpenYAMM DualS title
-card with **Controller settings**: tap any button to choose what it does, and set the look speed, both sticks' dead
+card with **Controller settings**: tap any button (the d-pad's four directions too) to choose what it does, and set the look speed, both sticks' dead
 zones and inverted looking. Changes work at once and stay on the device. The buttons press the game's own actions,
 so changing an action's key in the game's controls settings keeps the button working.
 
