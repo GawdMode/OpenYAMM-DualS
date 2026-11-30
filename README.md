@@ -13,7 +13,8 @@ screens, drawn by the game itself, and you use them by touch while you keep play
 - **Character screen:** the inventory with the party's portrait bar under it (tap a portrait to show that member,
   drop an item on one to give it), plus Stats, Skills and Awards.
   - **Drag** an item to move it, onto the paper doll to wear it, or onto a portrait to give it.
-  - **Hold** your finger on an item to see its details, just like in the game.
+  - **Tap** an item to see its details; they stay up until you tap again (the same item, another one, or anything
+    else). Holding a finger on an item also works.
   - Sort, the Workbench and the bags work as they do in the game.
 - **Switching:** the Journal's **Close** button switches the bottom screen to the Character screen, and the Character
   screen's **Exit** button switches it back to the Journal.

@@ -16374,10 +16374,10 @@ index 000000000..ae547331e
 +}
 diff --git a/game/companion/SecondScreen.cpp b/game/companion/SecondScreen.cpp
 new file mode 100644
-index 000000000..8b7e07d50
+index 000000000..6a0ce7324
 --- /dev/null
 +++ b/game/companion/SecondScreen.cpp
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,809 @@
 +#include "game/companion/SecondScreen.h"
 +
 +#include "game/app/GameInputSystem.h"
@@ -16498,7 +16498,60 @@ index 000000000..8b7e07d50
 +    std::optional<GameplayUiController::CharacterPage> characterPage;
 +    std::optional<size_t> characterMember;
 +    std::string forwardedStatus;
++    // An item's details pinned open by a tap (Character screen): where it was tapped, and which item it was.
++    struct PinnedInspect
++    {
++        float x = 0.0f;
++        float y = 0.0f;
++        GameplayUiController::ItemInspectSourceType sourceType = GameplayUiController::ItemInspectSourceType::None;
++        size_t memberIndex = 0;
++        uint8_t gridX = 0;
++        uint8_t gridY = 0;
++        EquipmentSlot equipmentSlot = EquipmentSlot::MainHand;
++        std::optional<GameplayUiController::CharacterPage> page;
++        std::optional<size_t> member;
++    };
++    std::optional<PinnedInspect> pinnedInspect;
 +};
++
++// The item under (x, y), as an inspect overlay would show it, or nothing.
++std::optional<ScreenState::PinnedInspect> inspectableItemAt(
++    GameplayScreenRuntime &context, GameplayInputFrame &input, int width, int height, float x, float y)
++{
++    const float savedX = input.pointerX;
++    const float savedY = input.pointerY;
++    const GameplayButtonInputState savedRight = input.rightMouseButton;
++    input.pointerX = x;
++    input.pointerY = y;
++    input.rightMouseButton.held = true;
++    std::optional<ScreenState::PinnedInspect> found;
++
++    if (GameplayHudOverlaySupport::tryPopulateItemInspectOverlayFromRenderedHudItems(context, width, height))
++    {
++        const GameplayUiController::ItemInspectOverlayState &overlay = context.itemInspectOverlay();
++        found = ScreenState::PinnedInspect{
++            .x = x,
++            .y = y,
++            .sourceType = overlay.sourceType,
++            .memberIndex = overlay.sourceMemberIndex,
++            .gridX = overlay.sourceGridX,
++            .gridY = overlay.sourceGridY,
++            .equipmentSlot = overlay.sourceEquipmentSlot,
++        };
++    }
++
++    context.itemInspectOverlay() = {};
++    input.pointerX = savedX;
++    input.pointerY = savedY;
++    input.rightMouseButton = savedRight;
++    return found;
++}
++
++bool sameItem(const ScreenState::PinnedInspect &a, const ScreenState::PinnedInspect &b)
++{
++    return a.sourceType == b.sourceType && a.memberIndex == b.memberIndex && a.gridX == b.gridX
++        && a.gridY == b.gridY && a.equipmentSlot == b.equipmentSlot;
++}
 +
 +// When the second screen last drew the game's screens (SDL_GetTicksNS), for gameScreensShown().
 +std::atomic<uint64_t> g_lastScreensDrawnNanoseconds{0};
@@ -16826,6 +16879,54 @@ index 000000000..8b7e07d50
 +            openMode(state, context);
 +        }
 +
++        // A stylus can't easily hold still on an item: on the Character screen a tap on an item shows its details and
++        // keeps them up until the next tap (on the same item, another item or anything else). Dragging still moves
++        // items, and a long press still shows details while held.
++        {
++            const bool characterShown = state.mode == Mode::Character && context.characterScreenReadOnly().open
++                && !context.activeEventDialog().isActive;
++            const bool tapped = input.leftMouseButton.pressed && !input.mobileTouchDragStarted
++                && !input.mobileTouchDragActive && !input.mobileTouchDragReleased && !input.rightMouseButton.held;
++
++            if (!characterShown || input.mobileTouchDragStarted || input.rightMouseButton.held
++                || context.heldInventoryItem().active)
++            {
++                state.pinnedInspect.reset();
++            }
++            else if (state.pinnedInspect
++                && (state.pinnedInspect->page != context.characterScreenReadOnly().page
++                    || state.pinnedInspect->member != context.characterScreenReadOnly().sourceIndex))
++            {
++                state.pinnedInspect.reset();
++            }
++
++            if (characterShown && tapped && !context.heldInventoryItem().active)
++            {
++                std::optional<ScreenState::PinnedInspect> item =
++                    inspectableItemAt(context, input, width, height, input.pointerX, input.pointerY);
++
++                if (item)
++                {
++                    const bool again = state.pinnedInspect && sameItem(*state.pinnedInspect, *item);
++                    state.pinnedInspect.reset();
++
++                    if (!again)
++                    {
++                        item->page = context.characterScreenReadOnly().page;
++                        item->member = context.characterScreenReadOnly().sourceIndex;
++                        state.pinnedInspect = item;
++                    }
++
++                    // The tap only shows (or hides) the details; it doesn't pick the item up.
++                    input.leftMouseButton = {};
++                }
++                else
++                {
++                    state.pinnedInspect.reset();
++                }
++            }
++        }
++
 +        // The party's portraits under the Character screen: tap one to show that member, drop an item on one to give
 +        // it (in play the main HUD takes these, before the screens and on a touch release after them).
 +        const bool portraitsShown = state.mode == Mode::Character && !context.activeEventDialog().isActive;
@@ -16898,6 +16999,34 @@ index 000000000..8b7e07d50
 +        GameplayHudOverlaySupport::updateSpellInspectOverlay(context, width, height);
 +        GameplayScreenController::updateStandardHudItemInspectOverlayFromMouse(
 +            context, input, width, height, true);
++
++        if (state.pinnedInspect && !input.rightMouseButton.held)
++        {
++            // Show the pinned item's details as a long press on it would; gone if the item is.
++            const float savedX = input.pointerX;
++            const float savedY = input.pointerY;
++            const GameplayButtonInputState savedRight = input.rightMouseButton;
++            input.pointerX = state.pinnedInspect->x;
++            input.pointerY = state.pinnedInspect->y;
++            input.rightMouseButton.held = true;
++            GameplayScreenController::updateStandardHudItemInspectOverlayFromMouse(
++                context, input, width, height, true);
++            const GameplayUiController::ItemInspectOverlayState &overlay = context.itemInspectOverlay();
++
++            if (!overlay.active || overlay.sourceType != state.pinnedInspect->sourceType
++                || overlay.sourceMemberIndex != state.pinnedInspect->memberIndex
++                || overlay.sourceGridX != state.pinnedInspect->gridX
++                || overlay.sourceGridY != state.pinnedInspect->gridY
++                || overlay.sourceEquipmentSlot != state.pinnedInspect->equipmentSlot)
++            {
++                context.itemInspectOverlay() = {};
++                state.pinnedInspect.reset();
++            }
++
++            input.pointerX = savedX;
++            input.pointerY = savedY;
++            input.rightMouseButton = savedRight;
++        }
 +
 +        // The stone strip above the screens, then the screens.
 +        if (state.contentOffsetY > 0)
